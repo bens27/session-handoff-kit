@@ -1163,6 +1163,36 @@ that ask the caller to act (`needs-confirmation`, `needs-context`,
 Trigger fixtures in `tests/triggers/` are static evidence: `tests/test_dispatch.py`
 classifies the should-not corpus locally, with no model call.
 
+## Liveness gate
+
+An AgentsRoom agent whose own assignment is `accepted` or `in_progress` must
+not end a turn silently while nothing runs for it (#211, #214). At Stop, on
+Claude and on Codex, `hooks/liveness_gate.py` reads the assignment files under
+`.agentsroom/agent-mail/assignments/` (read only). It blocks the turn once per
+assignment state unless one of these holds:
+
+- the session file sets `needsInput` or `waitingOnAgent` (waiting on the user
+  or another agent);
+- a run is recorded and still live: its pid is alive, or its log was written
+  within the last 120 seconds and does not yet show its done marker.
+
+Record a visible run with:
+
+```sh
+python3 skills/session-handoff/hooks/liveness_gate.py running --assignment <asg> --log <path> [--pid N] [--done-marker TEXT]
+```
+
+`liveness_gate.py clear [--assignment <asg>]` forgets recorded runs. Records
+and claims live in `.handoffs/.liveness/<agent>.json` and `<agent>.claims.json`.
+The block asks the agent to mark the assignment submitted with evidence,
+blocked with what and who, or to record a run. A stop continued by a block
+(`stop_hook_active`) is never blocked again, and any error lets the turn end.
+
+When the unsaved-checkpoint guard (#180) also fires, it takes priority: if it
+blocks, the gate is not checked and its once-per-state block is kept for the
+next stop. If the guard only warns, the gate's block is merged into the same
+Stop output.
+
 ## Changing the shape of a handoff
 
 The handoff document's structure is deliberately not inside `SKILL.md`. Each

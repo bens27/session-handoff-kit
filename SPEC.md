@@ -2054,6 +2054,29 @@ Oz / cloud harnesses: commit the repo-local form of everything (project
 `.handoffs/`) — a fresh managed environment has no user-level config; verify
 hooks fire before trusting the threshold there.
 
+## Liveness gate
+
+`hooks/liveness_gate.py` runs inside the Stop handler of `context_watch.py`
+on Claude and Codex (Codex 0.166 or later, with its hooks trusted). It applies
+only when `AGENTSROOM_AGENT_ID` is set.
+
+- **Inputs (read only):** `<project>/.agentsroom/agent-mail/assignments/asg-*.json`
+  (v1; the delegate equals this agent; the current state is the last history
+  entry of kind `state`), and `.agentsroom/sessions/<agent>.json` in the cwd or
+  an ancestor (`needsInput`, `waitingOnAgent`).
+- **Own state:** `<project>/.handoffs/.liveness/<agent>.json` holds run records
+  written by `liveness_gate.py running`. `<agent>.claims.json` maps each
+  assignment to the `state@history-length` it has already been blocked for.
+- **Verdict:** block when an `accepted` or `in_progress` assignment has no
+  live run and is not yet claimed at its current key. A run is live when its
+  pid is alive, or its log was written within 120 s and does not contain its
+  done marker. There is no block when `stop_hook_active` is set, when
+  `needsInput` or `waitingOnAgent` is true, or on any error.
+- **Coexistence with #180:** the gate is evaluated only when the guard's Stop
+  output carries no `decision`. Its verdict is then merged into that output,
+  or emitted alone when the guard is silent. #180's bands and the gate's claims
+  are separate files.
+
 ## 13. Installation summary
 
 **Skill folder (Claude Code, Codex):** copy or symlink

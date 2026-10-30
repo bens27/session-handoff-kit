@@ -1310,6 +1310,41 @@ def announce_manual_clear(evt):
         "/clear, then resume (no tmux pane to clear automatically). Hook session id: %s" % key)})
 
 
+def _liveness_gate_stop(evt):
+    """#214 hybrid liveness gate, Stop only. The #180 guard emits and exits
+    whenever it fires, so its output gets the gate's verdict merged in unless it
+    already blocks (then the gate is not evaluated and its claim survives). When
+    the guard is silent the gate may block on its own. Fails open."""
+    global emit_output
+    try:
+        import liveness_gate
+    except Exception:
+        liveness_gate = None
+    def verdict():
+        if liveness_gate is None:
+            return None
+        try:
+            return liveness_gate.check(evt)
+        except Exception:
+            return None
+    inner = emit_output
+    def merged(out):
+        if isinstance(out, dict) and "decision" not in out:
+            v = verdict()
+            if v:
+                out = dict(out, decision=v.get("decision", "block"), reason=v.get("reason", ""))
+        inner(out)
+    emit_output = merged
+    try:
+        nudge_unwritten_handoff(evt)  # every mode (#180)
+    finally:
+        emit_output = inner
+    v = verdict()
+    if v:
+        emit_output(v)
+        sys.exit(0)
+
+
 def handle_stop(evt):
     """Fully automatic mode, interactive session inside tmux: once this session's
     trigger has fired and a handoff was written after it, type /clear and then
@@ -1327,7 +1362,7 @@ def handle_stop(evt):
             if claim_once(evt, '.automatic-paused'):
                 emit_output({'systemMessage': '[context-watch] Automatic handoff paused. Checkpoint remains open at %s. Report the diagnostics; a fresh session can explicitly continue the handoff after addressing re-entry overhead or the restart budget.' % paused[-1]['path']})
             sys.exit(0)
-    nudge_unwritten_handoff(evt)  # every mode (#180)
+    _liveness_gate_stop(evt)  # #214: merges into or follows the #180 guard
     if not pane and not env("HANDOFF_AUTO_RUNNER") and (auto_mode_on() or env("AGENTSROOM_AGENT_ID")):
         announce_manual_clear(evt)
     if not auto_mode_on() or not pane or env("HANDOFF_AUTO_RUNNER"):
