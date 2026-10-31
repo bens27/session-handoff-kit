@@ -57,11 +57,13 @@ def _roots(cwd):
 
 
 def _state_dir(cwd):
-    return os.path.join(_roots(cwd)[0], ".handoffs", ".liveness")
+    # The common root (main checkout), not the worktree toplevel: a run recorded
+    # from one worktree must count for a Stop whose cwd is another.
+    return os.path.join(_roots(cwd)[-1], ".handoffs", ".liveness")
 
 
 def open_assignments(cwd, agent):
-    """[(id, state, history_len, title)] for this agent's open assignments.
+    """[(id, state, state_changes, title)] for this agent's open assignments.
     Unreadable or unrecognised files are skipped (fail open)."""
     found, seen = [], set()
     for root in _roots(cwd):
@@ -84,7 +86,7 @@ def open_assignments(cwd, agent):
             except Exception:
                 continue
             if state in OPEN_STATES:
-                found.append((doc.get("id") or name[:-5], state, len(doc["history"]), doc.get("title") or ""))
+                found.append((doc.get("id") or name[:-5], state, len(states), doc.get("title") or ""))
     return found
 
 

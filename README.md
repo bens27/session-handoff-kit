@@ -1183,7 +1183,7 @@ python3 skills/session-handoff/hooks/liveness_gate.py running --assignment <asg>
 ```
 
 `liveness_gate.py clear [--assignment <asg>]` forgets recorded runs. Records
-and claims live in `.handoffs/.liveness/<agent>.json` and `<agent>.claims.json`.
+and claims live in the main checkout's `.handoffs/.liveness/<agent>.json` and `<agent>.claims.json`.
 The block asks the agent to mark the assignment submitted with evidence,
 blocked with what and who, or to record a run. A stop continued by a block
 (`stop_hook_active`) is never blocked again, and any error lets the turn end.

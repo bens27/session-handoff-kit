@@ -2066,7 +2066,7 @@ only when `AGENTSROOM_AGENT_ID` is set.
   an ancestor (`needsInput`, `waitingOnAgent`).
 - **Own state:** `<project>/.handoffs/.liveness/<agent>.json` holds run records
   written by `liveness_gate.py running`. `<agent>.claims.json` maps each
-  assignment to the `state@history-length` it has already been blocked for.
+  assignment to the `state@<number of state changes>` (notes do not re-arm it) it has already been blocked for.
 - **Verdict:** block when an `accepted` or `in_progress` assignment has no
   live run and is not yet claimed at its current key. A run is live when its
   pid is alive, or its log was written within 120 s and does not contain its

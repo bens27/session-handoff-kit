@@ -106,6 +106,34 @@ class LivenessGate(unittest.TestCase):
         self.assertAllows(self.stop(active=True))
         self.assertBlocks(self.stop())  # the continuation did not spend the claim
 
+    def test_note_entries_do_not_rearm(self):
+        # Review gap 4: only state changes re-arm the claim, not progress notes.
+        self.assignment("issued", "in_progress")
+        self.assertBlocks(self.stop())
+        path = os.path.join(self.tmp, ".agentsroom", "agent-mail", "assignments", ASG + ".json")
+        with open(path) as f:
+            doc = json.load(f)
+        doc["history"].append({"at": 9, "by": AGENT, "kind": "note", "note": "progress"})
+        with open(path, "w") as f:
+            json.dump(doc, f)
+        self.assertAllows(self.stop())
+
+    def test_intent_recorded_in_worktree_counts_from_main_checkout(self):
+        # Review gap 1: run intents live at the common root, so a run recorded
+        # from a linked worktree is seen by a Stop whose cwd is elsewhere.
+        self.assignment("issued", "in_progress")
+        git = ["git", "-C", self.tmp, "-c", "user.email=t@t", "-c", "user.name=t"]
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "init"], check=True)
+        wt = os.path.join(self.tmp, "wt")
+        subprocess.run(git + ["worktree", "add", "-q", wt], check=True)
+        log = os.path.join(self.tmp, "run.log")
+        with open(log, "w") as f:
+            f.write("working\n")
+        p = subprocess.run([sys.executable, GATE, "running", "--assignment", ASG, "--log", log],
+                           cwd=wt, env=self.env(), capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertAllows(self.stop())
+
     # ---- allowing
     def test_submitted_or_blocked_allows(self):
         for st in ("submitted", "blocked", "verified", "closed", "rejected"):
