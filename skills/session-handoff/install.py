@@ -384,7 +384,7 @@ HOST_HOOKS = {
         "SessionStart": {"timeout": 20},
         "UserPromptSubmit": {"timeout": 20},
         "PostToolUse": {"timeout": 20},
-        "Stop": {"timeout": 10},  # liveness gate (#214); Codex >= 0.166, trusted hooks
+        "Stop": {"timeout": 10},  # liveness gate (#214); verified on Codex 0.150-0.166; hooks must be trusted
     },
 }
 

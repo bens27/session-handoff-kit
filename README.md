@@ -1188,6 +1188,10 @@ The block asks the agent to mark the assignment submitted with evidence,
 blocked with what and who, or to record a run. A stop continued by a block
 (`stop_hook_active`) is never blocked again, and any error lets the turn end.
 
+A nested CLI that inherits the agent id but runs under another session is
+not gated and does not spend the tab's block: the gate only counts the
+sessions that recorded runs or that the terminal pointer names.
+
 When the unsaved-checkpoint guard (#180) also fires, it takes priority: if it
 blocks, the gate is not checked and its once-per-state block is kept for the
 next stop. If the guard only warns, the gate's block is merged into the same

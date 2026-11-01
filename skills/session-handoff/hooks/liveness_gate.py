@@ -155,6 +155,30 @@ def _save(path, doc):
     os.replace(tmp, path)
 
 
+def _identity():
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import handoff_identity
+        return handoff_identity
+    except Exception:
+        return None
+
+
+def owner_sessions(cwd, intents):
+    """Sessions that speak for this tab: those its recorded runs were started
+    from, plus the terminal pointer's. Empty when none is known."""
+    found = {str(i.get("session") or "").strip() for i in intents.values() if isinstance(i, dict)} \
+        if isinstance(intents, dict) else set()
+    ident = _identity()
+    if ident is not None:
+        try:
+            found.add(ident.terminal_session(cwd))
+        except Exception:
+            pass
+    found.discard("")
+    return found
+
+
 def check(evt, claim=True):
     """Stop-hook verdict: None (allow) or {"decision": "block", "reason": ...}.
     claim=False evaluates without spending the once-per-state claim."""
@@ -171,6 +195,13 @@ def check(evt, claim=True):
             return None
         sdir = _state_dir(cwd)
         intents = _load(os.path.join(sdir, _safe(agent) + ".json"), {})
+        # Session match (#214 review gap 2): a nested CLI inheriting this tab's
+        # agent id ends turns under its own session; it is neither blocked nor
+        # allowed to spend the tab's claim. Unknown owner: gate as before.
+        owners = owner_sessions(cwd, intents)
+        sid = str(evt.get("session_id") or "").strip()
+        if owners and sid and sid not in owners:
+            return None
         claims_path = os.path.join(sdir, _safe(agent) + ".claims.json")
         claims = _load(claims_path, {})
         lines = []
@@ -224,8 +255,13 @@ def main(argv=None):
     if not isinstance(intents, dict):
         intents = {}
     if a.cmd == "running":
+        ident = _identity()
+        try:
+            session = ident.default_session(os.getcwd()) if ident else ""
+        except Exception:
+            session = ""
         intents[a.assignment] = {"log": os.path.abspath(a.log), "pid": a.pid, "done_marker": a.done_marker,
-                                 "at": time.time()}
+                                 "at": time.time(), "session": session}
     elif a.assignment:
         intents.pop(a.assignment, None)
     else:

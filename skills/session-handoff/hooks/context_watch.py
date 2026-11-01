@@ -515,10 +515,12 @@ def detect_agent(evt, entries):
     if forced in ("claude", "codex"):
         return forced
     path = evt.get("transcript_path") or ""
-    if ".codex" in path:
-        return "codex"
+    if ".codex" in path or evt.get("turn_id"):
+        return "codex"  # Codex Stop payloads carry turn_id
     if ".claude" in path:
         return "claude"
+    if "/codex/" in path.replace(os.sep, "/"):
+        return "codex"  # AgentsRoom Codex: ~/.agentsroom/codex/<proj>/sessions/...
     for e in entries:
         payload = e.get("payload")
         if isinstance(payload, dict) and payload.get("type") == "token_count":

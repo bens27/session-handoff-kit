@@ -64,8 +64,8 @@ class LivenessGate(unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
         return p
 
-    def stop(self, agent=True, active=False):
-        evt = {"hook_event_name": "Stop", "session_id": self.sid, "cwd": self.tmp,
+    def stop(self, agent=True, active=False, sid=None):
+        evt = {"hook_event_name": "Stop", "session_id": sid or self.sid, "cwd": self.tmp,
                "transcript_path": "", "stop_hook_active": active}
         p = subprocess.run([sys.executable, HOOK], input=json.dumps(evt), env=self.env(agent),
                            capture_output=True, text=True, timeout=30)
@@ -133,6 +133,21 @@ class LivenessGate(unittest.TestCase):
                            cwd=wt, env=self.env(), capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertAllows(self.stop())
+
+    def test_child_cli_session_neither_blocks_nor_spends_claim(self):
+        # Ben's decision on review gap 2 (session match): a nested CLI that
+        # inherits AGENTSROOM_AGENT_ID ends turns under its own session id.
+        self.assignment("issued", "in_progress")
+        log = os.path.join(self.tmp, "old.log")
+        with open(log, "w") as f:
+            f.write("x\n")
+        os.utime(log, (time.time() - 3600, time.time() - 3600))
+        env = dict(self.env(), HANDOFF_SESSION_ID=self.sid)
+        p = subprocess.run([sys.executable, GATE, "running", "--assignment", ASG, "--log", log],
+                           cwd=self.tmp, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertAllows(self.stop(sid="child-session"))
+        self.assertBlocks(self.stop())  # the owner's claim was not spent by the child
 
     # ---- allowing
     def test_submitted_or_blocked_allows(self):
@@ -223,3 +238,27 @@ class LivenessGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CodexDetection(unittest.TestCase):
+    """Review gap 3: AgentsRoom Codex transcripts have no '.codex' in their path."""
+
+    def setUp(self):
+        import importlib.util
+        self._saved = os.environ.pop("CONTEXT_WATCH_AGENT", None)
+        self.addCleanup(lambda: self._saved is not None and os.environ.__setitem__("CONTEXT_WATCH_AGENT", self._saved))
+        spec = importlib.util.spec_from_file_location("cw_detect_under_test", HOOK)
+        self.cw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.cw)
+
+    def test_agentsroom_codex_path_is_codex(self):
+        evt = {"transcript_path": "/Users/x/.agentsroom/codex/proj/sessions/2026/11/01/rollout-abc.jsonl"}
+        self.assertEqual(self.cw.detect_agent(evt, []), "codex")
+
+    def test_turn_id_payload_is_codex(self):
+        evt = {"transcript_path": "/somewhere/rollout.jsonl", "turn_id": "t-1"}
+        self.assertEqual(self.cw.detect_agent(evt, []), "codex")
+
+    def test_claude_path_stays_claude(self):
+        evt = {"transcript_path": "/Users/x/.claude/projects/p/s.jsonl"}
+        self.assertEqual(self.cw.detect_agent(evt, []), "claude")

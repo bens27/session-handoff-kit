@@ -2057,7 +2057,7 @@ hooks fire before trusting the threshold there.
 ## Liveness gate
 
 `hooks/liveness_gate.py` runs inside the Stop handler of `context_watch.py`
-on Claude and Codex (Codex 0.166 or later, with its hooks trusted). It applies
+on Claude and Codex (verified on Codex 0.150.0, 0.165.0 and 0.166.0, with its hooks trusted). It applies
 only when `AGENTSROOM_AGENT_ID` is set.
 
 - **Inputs (read only):** `<project>/.agentsroom/agent-mail/assignments/asg-*.json`
@@ -2072,6 +2072,12 @@ only when `AGENTSROOM_AGENT_ID` is set.
   pid is alive, or its log was written within 120 s and does not contain its
   done marker. There is no block when `stop_hook_active` is set, when
   `needsInput` or `waitingOnAgent` is true, or on any error.
+- **Session match:** each run record keeps the session it was started from
+  (terminal pointer, then `CODEX_THREAD_ID`, then `HANDOFF_SESSION_ID`). When
+  those sessions or the terminal pointer name an owner and the Stop's
+  `session_id` is not one of them, the gate allows the stop without spending
+  a claim, so nested CLIs that inherit `AGENTSROOM_AGENT_ID` are not gated.
+  When no owner is known, the gate applies.
 - **Coexistence with #180:** the gate is evaluated only when the guard's Stop
   output carries no `decision`. Its verdict is then merged into that output,
   or emitted alone when the guard is silent. #180's bands and the gate's claims
