@@ -1521,16 +1521,47 @@ def resume_missed_path(cwd):
     return base[:-len(".count")] + ".resume-missed" if base.endswith(".count") else base + ".resume-missed"
 
 
+def empty_file(path):
+    """Truncate `path` without following a symlink planted in the shared temp dir."""
+    os.close(os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW))
+
+
 def take_resume_missed_notice(cwd):
-    """The typer's notice for this project, removed so it shows once; '' if none."""
+    """The typer's notice for this project, shown once; '' if none.
+
+    Removed after reading; if removal fails it is emptied instead, and if that fails
+    too a sidecar records which write of the file was shown, so a notice that cannot
+    be cleared still shows once rather than never or on every prompt."""
     try:  # an odd cwd or a broken state dir must never block a prompt
         path = resume_missed_path(cwd)
         with open(path, encoding="utf-8") as f:
             text = f.read().strip()
-        os.remove(path)
-        return text
+            st = os.fstat(f.fileno())
     except Exception:
         return ""
+    if not text:
+        return ""
+    for clear in (os.remove, empty_file):
+        try:
+            clear(path)
+            return text
+        except Exception:
+            pass
+    # The typer rewrites the same text on every miss, so key on the write, not the text.
+    stamp = "%d:%d:%d" % (st.st_ino, st.st_size, st.st_mtime_ns)
+    shown = path + ".shown"
+    try:
+        with open(shown, encoding="utf-8") as f:
+            if f.read().strip() == stamp:
+                return ""
+    except Exception:
+        pass
+    try:
+        with open_private(shown) as f:
+            f.write(stamp + "\n")
+    except Exception:
+        pass  # better shown again than never shown
+    return text
 
 
 def auto_cli(argv):
