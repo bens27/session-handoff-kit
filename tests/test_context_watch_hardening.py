@@ -229,10 +229,17 @@ class StopAfterCwdDriftIntoWorktree(HookCase):
             subprocess.run(git + args, env=env, check=True, capture_output=True, timeout=30)
         self.worktree = os.path.join(self.root, ".claude", "worktrees", "x")
 
+    def env(self):
+        # A Codex shell's CODEX_THREAD_ID (or HANDOFF_SESSION_ID) makes the save record
+        # under that host session, not this test's; HANDOFF_STATE_DIR would leave the sandbox.
+        env = {k: v for k, v in os.environ.items()
+               if k not in CLEAN and k not in ("CODEX_THREAD_ID", "HANDOFF_SESSION_ID", "HANDOFF_STATE_DIR")}
+        env.update(self.QUIET, HOME=self.tmp, TMPDIR=self.tmp, CONTEXT_WATCH_LOG="0")
+        return env
+
     def hook(self, event, cwd):
-        env = {k: v for k, v in os.environ.items() if k not in CLEAN}
-        env.update(self.QUIET, HOME=self.tmp, TMPDIR=self.tmp, CONTEXT_WATCH_LOG="0",
-                   CONTEXT_WATCH_JEV="0", CONTEXT_WATCH_AGENT="claude")
+        env = self.env()
+        env.update(CONTEXT_WATCH_JEV="0", CONTEXT_WATCH_AGENT="claude")
         evt = {"hook_event_name": event, "session_id": self.sid, "cwd": cwd,
                "transcript_path": self.transcript}
         p = subprocess.run([sys.executable, HOOK], input=json.dumps(evt), env=env, cwd=cwd,
@@ -241,8 +248,7 @@ class StopAfterCwdDriftIntoWorktree(HookCase):
         return p.stdout
 
     def save(self):
-        env = {k: v for k, v in os.environ.items() if k not in CLEAN}
-        env.update(self.QUIET, HOME=self.tmp, TMPDIR=self.tmp, CONTEXT_WATCH_LOG="0")
+        env = self.env()
         doc = {"topic": "drift", "description": "fixture",
                "body": "## Objective\nContinue.\n## Current state\nReady.\n## Next steps\nTest.\n"}
         ledger = os.path.join(os.path.dirname(HOOK), "handoff_ledger.py")
