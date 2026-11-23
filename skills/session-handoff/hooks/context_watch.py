@@ -51,8 +51,8 @@ Optional auto-mode keys in the same files (never model thresholds):
   hook tells the subagent once to hand over: save its own checkpoint at
   ~/.context-watch/subagents/<parent session>/<agent_id>.md, commit WIP unless
   its brief forbids commits, and end with a short report naming that path and
-  the resume command, as a planned handover; one firmer repeat follows about
-  20k later, then nothing. State is keyed by agent_id under
+  the resume command, as a planned handover; one firmer repeat follows
+  "subagent_repeat_after" (int, default 20000) tokens later, then nothing. State is keyed by agent_id under
   ~/.context-watch/subagents. The subagent watch never types /clear and never
   touches the parent's checkpoint, latch or notice; no environment override
   (the Agent tool passes no env).
@@ -865,7 +865,7 @@ def _parse_map(raw):
 
 
 SETTING_KEYS = {"auto": bool, "at": int, "auto_max": int,
-                "subagent_at": int}  # not model thresholds
+                "subagent_at": int, "subagent_repeat_after": int}  # not model thresholds
 PROJECT_DISABLE_ONLY_KEYS = ("auto",)  # a project may disable, never enable (mandatory_gate.auto_setting)
 WARNING_WINDOW_KEY = "warning_window_tokens"  # advisory lead (23079574), never a model threshold
 
@@ -2029,7 +2029,8 @@ SUBAGENT_AT_KEY = "subagent_at"       # config key: subagent handover point
 # Above DEFAULT_TOKENS: a subagent stopping before its parent would reports its
 # limit as a failure (2026-11-22, a subagent stopped at 81k and said so).
 SUBAGENT_AT_DEFAULT = 160000
-SUBAGENT_REPEAT_LEAD = 20000          # the one firmer repeat fires this far past it
+SUBAGENT_REPEAT_AFTER_KEY = "subagent_repeat_after"  # config key: lead to the firmer repeat
+SUBAGENT_REPEAT_AFTER_DEFAULT = 20000  # the one firmer repeat fires this far past it
 
 SUBAGENT_REPORT_FIELDS = (
     "item id; worktree path; lane and seat; claim state (claimed / submitted / commit under "
@@ -2057,6 +2058,13 @@ def subagent_threshold(cwd):
     No environment override: the Agent tool cannot pass a subagent its own env."""
     value = _load_config_files(cwd, settings=True).get(SUBAGENT_AT_KEY)
     return value if isinstance(value, int) and value > 0 else SUBAGENT_AT_DEFAULT
+
+
+def subagent_repeat_after(cwd):
+    """subagent_repeat_after from the thresholds files (project over user),
+    default 20000; a non-positive or non-int value keeps the default."""
+    value = _load_config_files(cwd, settings=True).get(SUBAGENT_REPEAT_AFTER_KEY)
+    return value if isinstance(value, int) and value > 0 else SUBAGENT_REPEAT_AFTER_DEFAULT
 
 
 def subagent_state_path(agent_id, stage=1):
@@ -2112,7 +2120,8 @@ def handle_subagent(evt):
     """Planned-handover watch for an Agent-tool subagent (PostToolUse only).
     Occupancy comes from the subagent's own transcript, as the parent watch
     measures its own; the harness's per-run token figure is not window occupancy.
-    One notice at subagent_at, one firmer repeat ~20k later, nothing after.
+    One notice at subagent_at, one firmer repeat subagent_repeat_after later
+    (default 20000), nothing after.
     Never /clear, never the parent's checkpoint, latch or session note."""
     agent_id = evt.get("agent_id")
     if evt.get("hook_event_name") != "PostToolUse" or not agent_id:
@@ -2122,12 +2131,13 @@ def handle_subagent(evt):
         return
     breakdown = claude_usage(load_transcript_tail(path), sidechain=True)[0]
     occupancy = (breakdown or {}).get("occupancy") or 0
-    limit = subagent_threshold(evt.get("cwd") or os.getcwd())
+    cwd = evt.get("cwd") or os.getcwd()
+    limit = subagent_threshold(cwd)
     if occupancy < limit:
         return
     if claim_subagent_once(agent_id, 1):
         emit("claude", "PostToolUse", subagent_message(1, occupancy, limit, agent_id, evt.get("session_id")), "warn")
-    if occupancy >= limit + SUBAGENT_REPEAT_LEAD and claim_subagent_once(agent_id, 2):
+    if occupancy >= limit + subagent_repeat_after(cwd) and claim_subagent_once(agent_id, 2):
         emit("claude", "PostToolUse", subagent_message(2, occupancy, limit, agent_id, evt.get("session_id")), "warn")
 
 

@@ -568,8 +568,8 @@ unless its brief forbids commits, and end its turn with a short report naming
 the checkpoint path and the exact resume command. The notice calls this a
 planned handover, not a failure. The parent resumes it by launching a fresh
 subagent told to read that checkpoint; the continuation has a new `agent_id`,
-its own watch, and can hand over again. One firmer repeat follows about 20k
-tokens later, then nothing. State is keyed by `agent_id` under
+its own watch, and can hand over again. One firmer repeat follows
+`"subagent_repeat_after"` tokens later (int, default 20000), then nothing. State is keyed by `agent_id` under
 `~/.context-watch/subagents/`. The subagent checkpoint sits outside every
 project's `.handoffs` ledger, so it is never claimed, superseded or edited as
 the parent's; the subagent watch never types `/clear`, and parent events are

@@ -101,8 +101,8 @@ def resolve_settings(cwd, terminal):
     layers = (("this pane", pane), ("project", project), ("all agents", read_json(global_path()) or {}))
     out = {}
     for key, kind in context_watch.SETTING_KEYS.items():
-        if key == "at":
-            continue
+        if key not in DEFAULTS:
+            continue  # "at" and subagent_repeat_after are file-only: the panel edits neither
         out[key] = (DEFAULTS[key], "default")
         for source, data in layers:
             value = data.get(key)
