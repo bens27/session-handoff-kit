@@ -1,0 +1,50 @@
+{
+  "relay": {
+    "board": "d0f0d250fcc4041f4af560edb700ccac"
+  },
+  "gate": "pullboard spec check",
+  "spec": "SPEC.md",
+  "practice": "DOCTRINE.md",
+  "worktrees": "inside",
+  "verify": {
+    "policy": "any",
+    "family": "off"
+  },
+  "agents": {
+    "names": "suffix"
+  },
+  "lease": "2h",
+  "lanes": {
+    "review": {
+      "owns": [],
+      "starts": "any time: verifiers check submitted work and own no folders"
+    },
+    "hooks": {
+      "owns": [
+        "skills/session-handoff/hooks/",
+        "herdr-plugin/",
+        "tests/",
+        "README.md",
+        "skills/session-handoff/install.py",
+        "docs/local-rollout.md",
+        "plugins/session-handoff/hooks/hooks.json"
+      ]
+    },
+    "pi": {
+      "owns": [
+        "pi-extension/"
+      ]
+    }
+  },
+  "shared": [],
+  "commits": {
+    "requireIds": [
+      "feat",
+      "fix"
+    ]
+  },
+  "checks": {
+    "provesNothing": "hold"
+  },
+  "affectedTests": "python3 -m pytest -q"
+}
