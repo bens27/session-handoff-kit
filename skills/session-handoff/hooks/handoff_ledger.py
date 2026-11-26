@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""handoff-ledger: track which session handoffs are still open (untransferred).
+
+Layout:
+  ./.handoffs/<YYYYMMDD-HHMM>-<topic>.md   handoff files, named by ending
+                                           date/time, with front matter
+                                           (status: open|resumed|superseded|abandoned,
+                                           description: one-line summary,
+                                           skills: comma-separated skill names,
+                                           references: comma-separated paths,
+                                           project: absolute project root,
+                                           git: branch@sha when it was written)
+  ./.handoffs/<topic>.md                   legacy undated naming, still scanned
+  ./HANDOFF.md                             legacy single file, topic "default"
+
+A handoff is OPEN until a session actually resumes it and marks it, so session
+starts can announce untransferred work without ever re-announcing what has
+already been picked up. Re-handing-off the same thread writes a new dated file
+and marks the previous one superseded.
+
+The project root is the nearest ancestor of the working directory that has a
+./.handoffs/ directory (or whose per-project fallback directory holds a handoff
+recording it as `project:`), stopping at $HOME; otherwise the directory itself.
+A session started in a subfolder therefore still finds the project's handoffs.
+
+Subcommands:
+  list [dir] [--json] [--max-age-days N]   print open handoffs (default dir: .)
+  resolve <topic-or-path> [dir] [--json]   compact authoritative metadata;
+                                            use history for older records
+  new-path <topic> [dir] [--json]          print deterministic path data for a new handoff
+                                           (--json adds the handoff template)
+  claim <path> [--owner X]                 stamp a handoff as being resumed now, so a
+                                            parallel session start does not announce it;
+                                            refuses a live claim held by another owner
+  release <path> [--owner X]               drop a claim without resuming
+  resume <path> [--owner X]                legacy direct transfer; all callers
+                                            respect a live claim's owner
+  supersede <path> [--by <new-path>]       mark a handoff replaced by a newer one
+  abandon <path>                           mark a handoff dropped (never to be resumed)
+  save-path [dir]                          print where new handoffs should be saved
+
+Stdlib only. Also importable: scan(root, max_age_days, stats=None),
+project_root(start), mark_resumed(path), mark_superseded(path).
+"""
+
+import json
+import fcntl
+from contextlib import contextmanager
+import os
+import re
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta
+
+# Identity, project root and temp-state paths live in the identity module;
+# these names stay importable from the ledger for existing callers.
+from handoff_identity import (  # noqa: F401
+    parse_front_matter, read_front_matter as _read_fm, same_dir as _same_dir,
+    fallback_dir as _fallback_dir, fallback_claims as _fallback_claims,
+    linked_worktree_root as _linked_worktree_root, project_root,
+    session_note_path, project_pointer_path, read_project_pointer,
+    temp_bases, under_temp_base, handoffs_dir_usable)
+# The checkpoint record owns status, fingerprint, publication and seal; these
+# names stay importable from the ledger for existing callers.
+import handoff_workspace as workspace
+import handoff_runs
+import handoff_identity
+from handoff_record import (  # noqa: F401
+    CLOSED_STATUSES, Record, is_open, content_fingerprint, publication_valid,
+    _receipt_key, _mac, seal, valid_seal, trusted)
+
+# 20260811-1902-pantry-cli(.md) -> ended 2026-08-11T19:02, topic pantry-cli
+DATED_NAME = re.compile(r"^(\d{8})-(\d{4}|\d{6})-(.+)$")
+STAMP = "%Y-%m-%dT%H:%M"
+CLAIM_TTL = timedelta(hours=2)  # a claim older than this is a crashed session
+KNOWN_STATUSES = ("open", "resumed", "superseded", "abandoned")
+REQUIRED_SECTIONS = ("Objective", "Current state", "Next steps")
+RECOMMENDED_WORDS = 1500
+TOPIC_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def slugify_topic(value):
+    """Kebab-case form of a free-text topic, or '' when nothing usable remains."""
+    if not isinstance(value, str):
+        return ''
+    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return slug[:80].strip("-")
+
+
+class ConflictError(RuntimeError):
+    """The file changed between read and write, or a claim is held by another owner."""
+
+
+@contextmanager
+def locked(path):
+    """Stable sidecar lock: rename never changes the inode being locked."""
+    with open(str(path) + ".lock", "a") as f:
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ConflictError("busy; retry after the current operation finishes")
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _name_parts(path):
+    """(ended_iso_or_None, topic_from_name) from a dated or undated basename."""
+    base = os.path.splitext(os.path.basename(path))[0]
+    m = DATED_NAME.match(base)
+    if not m:
+        return None, base
+    d, t, topic = m.groups()
+    iso = "%s-%s-%sT%s:%s" % (d[:4], d[4:6], d[6:8], t[:2], t[2:4])
+    if len(t) == 6:
+        iso += ":" + t[4:6]
+    return iso, topic
+
+
+def _handoff_paths(root, errors=None):
+    """Every handoff readable for root, across BOTH locations a handoff can be
+    written to: the local ./.handoffs convention and the per-project fallback.
+    Reading only one of them silently hides whole projects' handoffs from
+    list, resolve, and the session-start announcer. Yields (path, in_fallback)."""
+    paths = []
+    seen = set()
+    fallback = _fallback_dir(root)
+    local = os.path.join(root, ".handoffs")
+    for hdir in (local, fallback):
+        if not os.path.isdir(hdir) or (hdir == local and not handoffs_dir_usable(root)):
+            continue
+        try:
+            names = sorted(os.listdir(hdir))
+        except OSError as exc:
+            if errors is not None:
+                errors.append({"path": hdir, "error": type(exc).__name__})
+            continue
+        for name in names:
+            if not name.endswith(".md"):
+                continue
+            path = os.path.join(hdir, name)
+            key = os.path.normcase(os.path.realpath(path))
+            if key in seen:
+                continue
+            seen.add(key)
+            paths.append((path, hdir == fallback))
+    legacy = os.path.join(root, "HANDOFF.md")
+    if os.path.isfile(legacy):
+        paths.append((legacy, False))
+    return paths, legacy
+
+
+def _is_legacy_single_file(path, legacy):
+    """The undated single-file convention, in either location."""
+    return path == legacy or os.path.basename(path) == "HANDOFF.md"
+
+
+def _problems(text, fm):
+    """Front-matter defects worth surfacing instead of silently defaulting."""
+    out = []
+    lines = text.splitlines()
+    if lines and lines[0].strip() == "---" and not fm:
+        out.append("front matter has no closing --- fence")
+    status = (fm.get("status") or "open").lower()[:240]
+    if status not in KNOWN_STATUSES:
+        out.append("unknown status %r (treated as open)" % status)
+    created = (fm.get("created") or "")[:240]
+    if created:
+        try:
+            datetime.fromisoformat(created)
+        except ValueError:
+            out.append("created %r is not ISO 8601" % created)
+    body = text.split("\n---\n", 1)[1] if fm and "\n---\n" in text else ""
+    if not body.strip():
+        out.append("checkpoint body is empty; preserve the incomplete file and finish its content")
+    else:
+        for section in REQUIRED_SECTIONS:
+            if not re.search(r"^## %s(?:[ \t].*)?$" % re.escape(section), body, re.M):
+                out.append("missing section '## %s' (heading must start with exactly this text; trailing text after a space is allowed)" % section)
+    return out
+
+
+_is_open = is_open
+
+
+def _split_csv(value):
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _retired(path, checkpoint_id):
+    """True when the notes sidecar carries a valid sealed `retired` line (auto-close, #162)."""
+    import handoff_notes
+    return (os.path.exists(handoff_notes.sidecar_path(path))
+            and handoff_notes.read(path, checkpoint_id)['retired'] is not None)
+
+
+def _records(root, errors=None):
+    """Every handoff belonging to root: {path, fm, text, mtime, topic, ended}.
+    Fallback-dir files that name a different `project:` belong to another
+    project sharing the same basename and are skipped."""
+    paths, legacy = _handoff_paths(root, errors)
+    out = []
+    for path, in_fallback in paths:
+        try:
+            mtime = os.path.getmtime(path)
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            fm = parse_front_matter(text)
+            if in_fallback and fm.get("project") and not _same_dir(fm["project"], root):
+                continue
+            if (fm.get('checkpoint_id') and fm.get('status') not in ('resumed', 'superseded', 'abandoned')
+                    and not publication_valid(path, text, fm)):
+                # Receipt damage cannot reopen closed work. Trust is checked separately
+                # before content can be executed or inherited.
+                fm['status'] = 'unpublished'
+            if fm.get('checkpoint_id') and _is_open(fm) and _retired(path, fm['checkpoint_id']):
+                fm['status'] = 'retired'  # sealed in the notes sidecar (#162); the file is never written
+            name_ended, name_topic = _name_parts(path)
+            topic = fm.get("topic") or name_topic
+            if _is_legacy_single_file(path, legacy) and "topic" not in fm:
+                topic = "default"
+            out.append({
+                "path": path, "fm": fm, "text": text, "record": Record(path, text, fm), "mtime": mtime, "topic": topic,
+                "legacy": _is_legacy_single_file(path, legacy),
+                "problems": _problems(text, fm),
+                "ended": ((fm.get("created") or name_ended) if fm.get("checkpoint_id")
+                          else name_ended or fm.get("created"))
+                         or datetime.fromtimestamp(mtime).strftime(STAMP),
+            })
+        except OSError as exc:
+            if errors is not None:
+                errors.append({"path": path, "error": type(exc).__name__})
+    replaced = {os.path.realpath(r["fm"]["predecessor"]) for r in out
+                if r["fm"].get("checkpoint_id") and r["fm"].get("predecessor") and not r["problems"]}
+    for r in out:
+        if os.path.realpath(r["path"]) in replaced and r["fm"].get("status") != "resumed":
+            r["fm"]["status"] = "superseded"  # never erase the record of a transfer
+    return out
+
+
+def _claimed_recently(fm, now):
+    try:
+        return now - datetime.strptime(fm.get("claimed", ""), STAMP) < CLAIM_TTL
+    except ValueError:
+        return False
+
+
+def age_notice(item, now=None):
+    """'parked N days (saved X)' when a checkpoint was saved over 24h ago, else ''.
+
+    Anchored on frontmatter `created`, which claim/release never rewrite; the
+    file's last write (`age_days`) is the fallback when `created` is missing
+    or unparseable.
+    """
+    created = item.get("created") or ""
+    try:
+        stamp = datetime.fromisoformat(created.replace("Z", "+00:00"))
+        days = int(((now or time.time()) - stamp.timestamp()) // 86400)
+        saved = created[:19]
+    except (TypeError, ValueError):
+        days = int(item.get("age_days") or 0)
+        saved = (item.get("parked") or "?")[:19]
+    if days < 1:
+        return ""
+    return "parked %d day%s (saved %s)" % (days, "" if days == 1 else "s", saved)
+
+
+def scan(root, max_age_days=14, stats=None):
+    """Return open handoffs under root as [{path, topic, ended, description,
+    skills, created, parked, last_resumed, age_days}], newest (most recently
+    ended) first, one per topic. `parked` is the checkpoint file's last write;
+    `last_resumed` is the newest resume of any checkpoint with the same topic.
+    If a dict is passed as stats it receives {"stale": n, "duplicates": n}:
+    open handoffs hidden for age, and older open handoffs of a newer one's topic."""
+    now = time.time()
+    root = project_root(root)
+    errors = []
+    records = _records(root, errors)
+    latest = {}
+    duplicates = 0
+    last_resumed = {}  # topic -> newest `resumed` stamp of any checkpoint of that topic
+    for r in records:
+        stamp = r["fm"].get("resumed") or ""
+        if stamp > last_resumed.get(r["topic"], ""):
+            last_resumed[r["topic"]] = stamp
+    for r in sorted(records, key=lambda r: (r["ended"], r["path"])):
+        if r["legacy"] and not r["fm"] and "handoff" not in "\n".join(r["text"].splitlines()[:5]).lower():
+            continue
+        if r["topic"] in latest and _is_open(latest[r["topic"]]["fm"]) and _is_open(r["fm"]):
+            duplicates += 1
+        latest[r["topic"]] = r
+    found, stale, claimed, incomplete = [], 0, 0, 0
+    incomplete_paths = []
+    for r in latest.values():
+        fm = r["fm"]
+        if fm.get('status') == 'unpublished':
+            incomplete += 1
+            incomplete_paths.append(r['path'])
+            continue
+        if not _is_open(fm):
+            continue
+        if _claimed_recently(fm, datetime.now()):
+            claimed += 1
+            continue
+        age = (now - r["mtime"]) / 86400
+        if age > max_age_days:
+            stale += 1
+            continue
+        found.append(dict(path=r["path"], topic=r["topic"], ended=r["ended"][:64],
+                          description=(fm.get("description") or "")[:240],
+                          skills=(fm.get("skills") or "")[:240], git=(fm.get("git") or "")[:240],
+                          terminal=(fm.get("terminal") or "")[:120],
+                          session_id=fm.get("session_id") or "",
+                          created=(fm.get("created") or r["ended"])[:64],
+                          parked=datetime.fromtimestamp(r["mtime"]).isoformat(timespec="seconds"),
+                          last_resumed=last_resumed.get(r["topic"], "")[:64],
+                          age_days=round(age, 1), problems=r["problems"][:8]))
+    found.sort(key=lambda h: (h["ended"], h["path"]), reverse=True)
+    if stats is not None:
+        stats.update(stale=stale, claimed=claimed, incomplete=incomplete, incomplete_paths=incomplete_paths, duplicates=duplicates, errors=errors)
+    return found
+
+
+def terminal_latest(root, terminal):
+    """Newest checkpoint written by this terminal, any status, or None (#180).
+
+    Recovery evidence only: callers show it and never resume it on their own."""
+    if not terminal:
+        return None
+    mine = [r for r in _records(project_root(root))
+            if r["fm"].get("checkpoint_id") and r["fm"].get("terminal") == terminal]
+    if not mine:
+        return None
+    r = max(mine, key=lambda r: (r["ended"], r["path"]))
+    return dict(path=r["path"], topic=r["topic"], ended=r["ended"][:64],
+                status=r["fm"].get("status") or "open",
+                description=(r["fm"].get("description") or "")[:240])
+
+
+def _topic_for_path(path, legacy=None):
+    fm = _read_fm(path)
+    _, name_topic = _name_parts(path)
+    topic = fm.get("topic") or name_topic
+    if _is_legacy_single_file(path, legacy) and "topic" not in fm:
+        topic = "default"
+    return topic
+
+
+def resolve(topic_or_path, root):
+    if os.path.isfile(topic_or_path):
+        topic = _topic_for_path(topic_or_path)
+    else:
+        topic = topic_or_path
+    root = project_root(root)
+
+    chain = [{
+        "path": r["path"],
+        "status": (r["fm"].get("status") or "open").lower(),
+        "ended": r["ended"],
+        "description": (r["fm"].get("description") or "")[:240],
+        "references": _split_csv(r["fm"].get("references") or ""),
+        "problems": r["problems"],
+        "fingerprint": content_fingerprint(r["text"]),
+        "resumed_by": r["fm"].get("resumed_by"),
+        "resumed": r["fm"].get("resumed"),
+    } for r in _records(root) if r["topic"] == topic]
+    chain.sort(key=lambda h: (h["ended"], h["path"]))
+
+    # Only the authoritative (newest) handoff's references are current: earlier
+    # handoffs' references were either carried forward or deliberately dropped.
+    refs = list(dict.fromkeys(chain[-1]["references"])) if chain else []
+    must_also_read, missing = [], []
+    for ref in refs:
+        full = os.path.join(root, os.path.expanduser(ref))
+        if not os.path.exists(full):
+            missing.append(ref)
+        must_also_read.append(ref)
+    return {
+        "topic": topic,
+        "chain": chain,
+        "authoritative": chain[-1]["path"] if chain else None,
+        "must_also_read": must_also_read,
+        "missing_references": missing,
+        "unresolved_references": [],
+    }
+
+
+def save_path(root):
+    abs_root = project_root(root)
+    hdir = os.path.join(abs_root, ".handoffs")
+    if handoffs_dir_usable(abs_root):
+        return hdir
+    if os.path.lexists(hdir) and os.path.realpath(abs_root) in temp_bases():
+        return _fallback_dir(abs_root)  # an untrusted temp-base .handoffs is never written
+    if _linked_worktree_root(abs_root) and not _fallback_claims(abs_root):
+        return hdir
+    return _fallback_dir(abs_root)
+
+
+def _git_position(root):
+    """'branch@shortsha' for root, or '' when it is not a git work tree."""
+    return workspace.position(root)
+
+
+def read_session_note(root, max_age_s=86400, session=None):
+    if not session:
+        return {}
+    try:
+        with open(session_note_path(root, session), encoding="utf-8") as f:
+            note = json.load(f)
+        if time.time() - float(note.get("ts") or 0) <= max_age_s:
+            return note
+    except Exception:
+        pass
+    return {}
+
+
+def transcript_skills(path):
+    """Skill names this Claude session loaded, in first-use order, read from
+    the Skill tool calls in its transcript."""
+    seen = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:  # ponytail: full scan; tail-only if transcripts get huge
+                if '"Skill"' not in line:
+                    continue
+                try:
+                    msg = json.loads(line).get("message") or {}
+                except ValueError:
+                    continue
+                for block in msg.get("content") or []:
+                    if isinstance(block, dict) and block.get("type") == "tool_use" \
+                            and block.get("name") == "Skill":
+                        name = str((block.get("input") or {}).get("skill") or "").strip()
+                        if name and name not in seen:
+                            seen.append(name)
+    except OSError:
+        pass
+    return seen
+
+
+def read_template():
+    """handoff-template.md from the skill folder these hooks live in, so the
+    agent never has to read a file outside its working directory. "" when
+    absent: the agent reads the file itself."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                        "handoff-template.md")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def new_path(topic, root):
+    now = datetime.now()
+    abs_root = project_root(root)
+    directory = save_path(abs_root)
+    git_position = _git_position(abs_root)
+    stem = "%s-%s" % (now.strftime("%Y%m%d-%H%M"), topic)
+    filename, n = stem + ".md", 2
+    while os.path.exists(os.path.join(directory, filename)):
+        filename, n = "%s-%d.md" % (stem, n), n + 1  # topic: front matter keeps the topic
+    return {
+        "directory": directory,
+        "filename": filename,
+        "path": os.path.join(directory, filename),
+        "created": now.strftime(STAMP),
+        "project": abs_root,
+        "git": git_position,
+        "reason": "user-parked",  # context-pressure is only known to save, which has the session
+        "skills": "",  # execution dependencies are explicit, not all past Skill calls
+    }
+
+
+def _stat_key(path):
+    st = os.stat(path)
+    return st.st_mtime_ns, st.st_size
+
+
+def _atomic_write(path, text, expect):
+    """Write text via a temp file + fsync + rename, refusing (ConflictError)
+    when the file's (mtime_ns, size) is no longer `expect`."""
+    directory = os.path.dirname(os.path.abspath(path))
+    mode = os.stat(path).st_mode & 0o7777
+    fd, tmp = tempfile.mkstemp(prefix=".handoff-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        if _stat_key(path) != expect:
+            raise ConflictError("%s changed while it was being updated; retry" % path)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _set_fields(path, fields, drop):
+    """Rewrite front matter: remove lines whose key starts with any of drop,
+    then append fields in order. Adds a header to files without one."""
+    before = _stat_key(path)
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    new = ["%s: %s" % kv for kv in fields]
+    lines = text.splitlines()
+    end = None
+    if lines and lines[0].strip() == "---":
+        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is not None:
+        block = [l for l in lines[1:end] if not l.strip().lower().startswith(drop)]
+        new_text = "\n".join(["---"] + block + new + lines[end:]) + (
+            "\n" if text.endswith("\n") else "")
+    else:
+        _, topic = _name_parts(path)
+        if os.path.basename(path) == "HANDOFF.md":
+            topic = "default"
+        new_text = "---\ntopic: %s\n%s\n---\n" % (topic, "\n".join(new)) + text
+    _atomic_write(path, new_text, before)
+
+
+def _mark_unlocked(path, status, superseded_by=None):
+    """Flip a handoff's status and stamp the time. Idempotent."""
+    stamp = datetime.now().strftime(STAMP)
+    fields = [("status", status), (status, stamp)]
+    drop = ("status:", "resumed:", "superseded:", "abandoned:", "claimed:", "claim_owner:")
+    if superseded_by is not None:
+        drop += ("superseded_by:",)
+        fields.append(("superseded_by", superseded_by))
+    _set_fields(path, fields, drop)
+    return stamp
+
+
+def _mark(path, status, superseded_by=None, owner=None):
+    with locked(path):
+        _check_owner(path, owner)
+        return _mark_unlocked(path, status, superseded_by)
+
+
+def _check_owner(path, owner):
+    """Raise ConflictError when a live claim is held by an owner other than
+    `owner` (an owner-less caller counts as different). Unowned or expired
+    claims never block."""
+    fm = _read_fm(path)
+    holder = fm.get("claim_owner")
+    if holder and holder != owner and _claimed_recently(fm, datetime.now()):
+        raise ConflictError("%s is claimed by %s since %s" % (path, holder, fm.get("claimed")))
+
+
+def claim(path, owner=None):
+    with locked(path):
+        _check_owner(path, owner)
+        stamp = datetime.now().strftime(STAMP)
+        fields = [("claimed", stamp)] + ([("claim_owner", owner)] if owner else [])
+        _set_fields(path, fields, ("claimed:", "claim_owner:"))
+        return stamp
+
+
+def claim_report(path):
+    """Lines a resuming session needs after claiming: template problems, the
+    handoff's `verify:` command, how far the repository moved since `git:`, and
+    whether each recorded subagent is live, finished or stopped."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    fm = parse_front_matter(text)
+    out = ["problem: %s" % p for p in _problems(text, fm)]
+    if fm.get("verify"):
+        # Untrusted checkpoints need the user's confirmation before this runs.
+        out.append("verify: %s%s" % (fm["verify"], "" if trusted(path, text, fm) else " (untrusted: confirm with the user before running)"))
+    sha = fm.get("git", "").rpartition("@")[2]
+    root = fm.get("project") or project_root(os.path.dirname(path))
+    if sha and os.path.isdir(root):
+        commits, dirty = workspace.movement(root, sha)
+        if commits is not None:
+            out.append("commits_since: %s" % commits)
+        if dirty is not None:
+            out.append("dirty: %d" % dirty)
+    out.extend(handoff_runs.subagent_report(fm.get("subagents", "")))
+    seat = fm.get("pullboard_seat", "")
+    if seat and os.path.isdir(root) and handoff_identity.seat_holder(root, [fm.get("session_id", "")]) == seat:
+        # G31: the saving session still holds the seat; once taken over, stay silent.
+        out.append("pullboard_seat: %s was held by the saving session; continue it with `%s`"
+                   % (seat, handoff_identity.takeover_step(root)))
+    return out
+
+
+def release(path, owner=None):
+    with locked(path):
+        _check_owner(path, owner)
+        _set_fields(path, [], ("claimed:", "claim_owner:"))
+
+
+def mark_resumed(path):
+    return _mark(path, "resumed")
+
+
+def mark_superseded(path):
+    return _mark(path, "superseded")
+
+
+def _cli(argv):
+    from handoff_cli import cli
+    return cli(argv, sys.modules[__name__])
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(_cli(sys.argv[1:]))
+    except OSError as exc:
+        print("blocked: %s. Keep the checkpoint; report the failed location and restore access before retrying. Do not adopt or clear the session." % exc, file=sys.stderr)
+        sys.exit(1)
