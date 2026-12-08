@@ -30,6 +30,7 @@ class HumanLayerTests(unittest.TestCase):
         self.host = self.home / 'host.json'
         self.fake = self.home / 'humanlayer'
         self.fake.write_text('#!' + sys.executable + '\nimport json,sys\nfrom pathlib import Path\n'
+                             'assert sys.argv[1:3] == ["api", "sync"] and sys.argv[3] in ("sessions", "tasks")\n'
                              'data=json.loads(Path(__file__).with_name("host.json").read_text())\n'
                              'print(json.dumps(data[sys.argv[3]]))\n')
         self.fake.chmod(0o700)
@@ -39,7 +40,7 @@ class HumanLayerTests(unittest.TestCase):
         return dict(id=session, task_id='task', host_id='host', working_directory=str(self.root),
                     coding_agent='codelayer', provider='codex', status='running', **extra)
 
-    def call(self, request, session='source'):
+    def call(self, request, session='source', operation='dispatch'):
         self.host.write_text(json.dumps(dict(sessions=dict(rows=self.rows), tasks=dict(rows=[
             dict(id='task', workspace_id='workspace', default_working_directory=str(self.root))]))))
         env = dict(self.env)
@@ -47,11 +48,109 @@ class HumanLayerTests(unittest.TestCase):
             env.pop('HUMANLAYER_SESSION_ID', None)
         else:
             env['HUMANLAYER_SESSION_ID'] = session
-        p = subprocess.run([sys.executable, '-B', str(ADAPTER), 'dispatch', '--root', str(self.root),
+        p = subprocess.run([sys.executable, '-B', str(ADAPTER), operation, '--root', str(self.root),
                             '--task-id', 'task', '--input', '-'], input=json.dumps(request),
                            cwd=self.root, env=env, text=True, capture_output=True, timeout=30)
         self.assertTrue(p.stdout.strip(), p.stderr)
         return p.returncode, json.loads(p.stdout)
+
+    def test_capabilities_separate_manual_from_unsupported_automatic_operations(self):
+        self.env['HANDOFF_AUTO'] = '1'
+        code, out = self.call({}, operation='capabilities')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out['outcome'], 'assessed')
+        self.assertTrue(out['manual']['available'])
+        self.assertEqual(out['manual']['identity']['session_id'], 'source')
+        self.assertFalse(out['observation']['available'])
+        self.assertIsNone(out['observation']['occupancy_tokens'])
+        self.assertFalse(out['automatic_transition']['available'])
+        self.assertFalse(out['automatic_enabled'])
+        for operation in ('pressure_notice', 'automatic_transition'):
+            self.assertFalse(out['operations'][operation]['available'])
+            self.assertTrue(out['operations'][operation]['refusals'])
+        self.assertFalse((self.root / '.handoffs').exists())
+        self.assertFalse((self.home / '.context-watch').exists())
+
+    def test_capabilities_do_not_trust_host_shaped_claims_or_bad_identity(self):
+        self.rows[0].update(capabilities={'live': True, 'automatic': True},
+                            usage={'total_tokens': 0}, lifecycle={'ordered': True})
+        _, out = self.call({'live': True}, operation='capabilities')
+        self.assertFalse(out['observation']['available'])
+        self.assertIsNone(out['observation']['occupancy_tokens'])
+        for field, value in (('HUMANLAYER_SESSION_EXPIRES', '0'),
+                             ('HUMANLAYER_SESSION_EXPIRES', 'not-a-time'),
+                             ('RIPTIDE_DAEMON_EXPECTED_IDENTITY', '[]')):
+            with self.subTest(field=field, value=value):
+                old = self.env[field]
+                self.env[field] = value
+                code, out = self.call({}, operation='capabilities')
+                self.assertEqual(code, 0, out)
+                self.assertFalse(out['manual']['available'])
+                self.assertFalse(out['automatic_enabled'])
+                self.assertEqual(out['operations']['save']['refusals'][0]['reason'], 'identity-unavailable')
+                self.env[field] = old
+        self.rows[0]['workspace_id'] = 'foreign'
+        _, out = self.call({}, operation='capabilities')
+        self.assertFalse(out['manual']['available'])
+        self.assertEqual(out['operations']['save']['refusals'][0]['reason'], 'identity-conflict')
+
+    def test_capabilities_report_missing_malformed_and_conflicting_manual_evidence(self):
+        for rows in ([], ['not-an-object'], [self.row('source'), self.row('source')]):
+            with self.subTest(rows=rows):
+                self.rows = rows
+                code, out = self.call({}, operation='capabilities')
+                self.assertEqual(code, 0, out)
+                self.assertFalse(out['manual']['available'])
+                self.assertEqual(out['operations']['save']['refusals'][0]['reason'], 'host-evidence-unavailable')
+                self.assertIsNone(out['observation']['occupancy_tokens'])
+        self.rows = [self.row('source')]
+        self.env['CODEX_THREAD_ID'] = 'foreign-native-thread'
+        _, out = self.call({}, operation='capabilities')
+        self.assertFalse(out['manual']['available'])
+        self.assertEqual(out['operations']['manual_resume']['refusals'][0]['reason'], 'identity-conflict')
+        self.env.pop('CODEX_THREAD_ID')
+        _, out = self.call({}, session=None, operation='capabilities')
+        self.assertFalse(out['manual']['available'])
+        self.assertEqual(out['operations']['save']['refusals'][0]['reason'], 'identity-unavailable')
+
+    def test_capability_probe_requires_opt_in_and_never_claims_live_collection(self):
+        self.host.write_text(json.dumps(dict(sessions=dict(rows=self.rows), tasks=dict(rows=[
+            dict(id='task', workspace_id='workspace')]))))
+        record = self.home / 'capabilities.json'
+        common = [sys.executable, str(REPO / 'tests/probe_humanlayer.py'), 'capabilities',
+                  '--root', str(self.root), '--task-id', 'task', '--session-id', 'source',
+                  '--workspace-id', 'workspace', '--host-id', 'host', '--record', str(record),
+                  '--limits', 'fixture: no model calls']
+        def probe(*flags):
+            return subprocess.run(common + list(flags), env=self.env, cwd=self.root,
+                                  text=True, capture_output=True, timeout=30)
+        missing = probe('--live')
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('--live --disposable-task', json.loads(missing.stdout)['action'])
+        self.assertFalse(record.exists())
+        result = probe('--fixture-only')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out['reason'], 'host-contract-unavailable')
+        self.assertEqual(out['evidence_level'], 'fixture-only')
+        self.assertEqual(out['collected'], {'completed_calls': 0, 'lifecycle_events': 0, 'instructions': 0})
+        self.assertFalse(out['live_trace_proven'])
+        self.assertEqual(json.loads(record.read_text()), out)
+        before = record.read_bytes()
+        repeated = probe('--live', '--disposable-task')
+        self.assertNotEqual(repeated.returncode, 0)
+        self.assertEqual(record.read_bytes(), before)
+        record.unlink()
+        mismatch = probe('--fixture-only', '--session-id', 'foreign')
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertFalse(record.exists())
+        # These flags still use the isolated fake host, not a live invocation.
+        opted_in = probe('--live', '--disposable-task')
+        self.assertEqual(opted_in.returncode, 1, opted_in.stdout + opted_in.stderr)
+        opted_in_report = json.loads(opted_in.stdout)
+        self.assertEqual(opted_in_report['evidence_level'], 'metadata-only-not-live-trace')
+        self.assertFalse(opted_in_report['live_trace_proven'])
+        self.assertFalse(opted_in_report['assessment']['automatic_enabled'])
 
     def save(self):
         code, out = self.call(dict(operation='save', draft=dict(topic='work', description='Work',

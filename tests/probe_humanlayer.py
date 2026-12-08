@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicit disposable-task manual receipt probe. Never creates or transitions sessions."""
+"""Explicit disposable-task receipt/capability probes. Never creates or transitions sessions."""
 import argparse
 import hashlib
 import json
@@ -96,6 +96,35 @@ def run(args):
     return result
 
 
+def run_capabilities(args):
+    if not args.fixture_only and not (args.live and args.disposable_task):
+        raise ValueError('Capability checks require --live --disposable-task, or --fixture-only; no calls, instruction sends or session launches are authorized by this probe.')
+    record = Path(args.record).absolute()
+    if record.exists() or record.is_symlink():
+        raise ValueError('Evidence output already exists; preserve it, never upgrade fixtures or retry collection implicitly.')
+    report = adapter.capabilities(args.root, args.task_id)
+    observed = report['manual']['identity']
+    if not report['manual']['available']:
+        raise ValueError('Manual identity unavailable; inspect adapter capabilities before probing.')
+    for field in ('session_id', 'workspace_id', 'host_id'):
+        expected = getattr(args, field)
+        if field == 'workspace_id' and expected == 'null':
+            expected = None
+        if observed[field] != expected:
+            raise ValueError('Disposable-task binding differs at ' + field)
+    result = dict(outcome='blocked', reason='host-contract-unavailable',
+                  evidence_level='fixture-only' if args.fixture_only else 'metadata-only-not-live-trace',
+                  live_trace_proven=False, assessment=report, limits=args.limits[:500],
+                  collected=dict(completed_calls=0, lifecycle_events=0, instructions=0),
+                  action='No supported usage/lifecycle/delivery contract established. Obtain upstream schema and semantics before implementing live collection; no launch or send attempted.')
+    # Exclusive creation prevents replacing evidence, including through a final symlink.
+    fd = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as output:
+        json.dump(result, output)
+        output.write('\n')
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='mode', required=True)
@@ -110,13 +139,21 @@ def main():
     manual.add_argument('--disposable-task', action='store_true', help='Explicit confirmation that this task/worktree is disposable')
     for name in ('protected', 'expected-output', 'expected-text', 'limits', 'checkpoint'):
         manual.add_argument('--' + name)
+    capabilities = sub.add_parser('capabilities', description='Read-only assessment on an explicitly identified disposable task. Bounds: at most two exact-ID metadata queries, two rows each, 20 seconds and 1MB response-read each. Target trace: one completed call, one lifecycle event, one instruction; collection is BLOCKED pending supported host contracts, so all collected counts remain zero. No polling, hydration, sends, launches or retries. Fixture input cannot certify live provenance.')
+    for name in ('root', 'task-id', 'session-id', 'workspace-id', 'host-id', 'record', 'limits'):
+        capabilities.add_argument('--' + name, required=True,
+                                  help='Use null for no workspace' if name == 'workspace-id' else None)
+    capability_opt = capabilities.add_mutually_exclusive_group(required=True)
+    capability_opt.add_argument('--live', action='store_true', help='Explicit read-only host opt-in, not proof of a live capability trace')
+    capability_opt.add_argument('--fixture-only', action='store_true', help='Always labeled fixture-only; cannot be upgraded')
+    capabilities.add_argument('--disposable-task', action='store_true', help='Required with --live; never use the implementation session')
     args = parser.parse_args()
     try:
-        result = run(args)
+        result = run_capabilities(args) if args.mode == 'capabilities' else run(args)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         result = dict(outcome='failed', action=str(exc)[:500] + ' Preserve checkpoint and evidence; never launch replacement sessions automatically.')
     print(json.dumps(result))
-    return int(result['outcome'] == 'failed')
+    return int(result['outcome'] in ('failed', 'blocked'))
 
 
 if __name__ == '__main__':

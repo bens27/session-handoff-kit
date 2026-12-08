@@ -1,4 +1,4 @@
-"""On-request HumanLayer CodeLayer/Codex continuation; no hooks or session launch."""
+"""Manual HumanLayer continuation and read-only capability assessment; no session launch."""
 import argparse
 import json
 import os
@@ -95,6 +95,45 @@ def child_environment(observed):
     return child
 
 
+def capabilities(root, task_id):
+    """Assess only implemented, documented seams; metadata cannot certify automation."""
+    observed = None
+    manual_refusals = []
+    try:
+        observed = observe(root, task_id)
+        child_environment(observed)
+    except Refusal as exc:
+        manual_refusals.append(dict(reason=exc.reason, detail=str(exc)[:500]))
+    observation_refusals = [
+        dict(reason='last-call-usage-unavailable', detail='Need a supported session/call ID, order, last-call input/output occupancy and model/window provenance; event-list help does not define these semantics.'),
+        dict(reason='reset-semantics-unavailable', detail='Need documented compaction/reset boundaries and ordering/replay behavior for the same usage feed.'),
+        dict(reason='lifecycle-delivery-unavailable', detail='Need a supported ordered completed-call notification and correlated same-session instruction delivery receipt; continue/send help alone does not prove delivery.')]
+    transition_refusals = [
+        dict(reason='continuation-scope-unavailable', detail='Need independently observed source/successor identity and a concurrent-session-safe continuation scope; task ID and inherited terminal variables are insufficient.'),
+        dict(reason='effective-settings-unavailable', detail='Need complete effective launch settings, not defaults or possibly omitted session-row fields.'),
+        dict(reason='source-quiescence-unavailable', detail='Need a source-quiescence guarantee before successor execution and complete settled worker/process inventory.'),
+        dict(reason='launch-reconciliation-unavailable', detail='Need documented durable request correlation, idempotency and status reconciliation after uncertain acceptance; create --session-id alone does not establish those guarantees.'),
+        dict(reason='fresh-start-unavailable', detail='Need supported evidence that minimal-prompt creation excludes prior conversation and independently binds exact checkpoint adoption.')]
+    def operation(refusals):
+        return dict(available=not refusals, refusals=list(refusals))
+    return dict(
+        format=1, outcome='assessed', manual_only=True, automatic_enabled=False,
+        evidence_level='metadata-assessment-not-live-capability-proof',
+        manual=dict(available=not manual_refusals, identity=observed, refusals=manual_refusals),
+        observation=dict(available=False, occupancy_tokens=None, refusals=observation_refusals),
+        automatic_transition=dict(available=False, refusals=transition_refusals),
+        operations=dict(save=operation(manual_refusals), retrieve=operation(manual_refusals),
+                        manual_resume=operation(manual_refusals),
+                        pressure_notice=operation(manual_refusals + observation_refusals),
+                        automatic_transition=operation(manual_refusals + observation_refusals + transition_refusals)),
+        evidence=[dict(interface='humanlayer api sync sessions/tasks', scope='Fresh exact-ID metadata queries only; environment cross-check is the manual seam, not automatic attestation.'),
+                  dict(interface='humanlayer api sessions events list / sync conversation-events --help', scope='Read interfaces exist; no verified usage or lifecycle schema.'),
+                  dict(interface='humanlayer api sessions v2 continue/create --help', scope='Delivery/creation interfaces exist; not invoked, no automatic contract established.')],
+        bounds=dict(max_metadata_queries=2, rows_per_query=2, timeout_seconds_per_query=20,
+                    response_read_bytes_per_query=1_000_000, launches=0, instruction_sends=0),
+        action='Use on-request manual saving/continuation. Automatic support requires the upstream contracts in refusals and a bounded disposable-task trace; this report never enables it.')
+
+
 def ledger_call(args, root, env, request=None):
     done = subprocess.run([sys.executable, '-B', str(Path(__file__).with_name('handoff_ledger.py')), *args],
                           cwd=root, env=env, input=json.dumps(request) if request is not None else None,
@@ -161,17 +200,22 @@ def dispatch(request, root, task_id):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=['dispatch'])
+    parser.add_argument('operation', choices=['dispatch', 'capabilities'])
     parser.add_argument('--root', default='.')
     parser.add_argument('--task-id', required=True)
     parser.add_argument('--input', default='-')
     args = parser.parse_args()
     try:
-        out = dispatch(json.loads(protocol.read_cli_input(args.input)), args.root, args.task_id)
+        if args.operation == 'capabilities':
+            out = capabilities(args.root, args.task_id)
+        else:
+            out = dispatch(json.loads(protocol.read_cli_input(args.input)), args.root, args.task_id)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         out = dict(outcome='blocked', reason=getattr(exc, 'reason', 'invalid-request'),
                    action=str(exc)[:500], manual_only=True)
     print(json.dumps(out))
+    if out['outcome'] == 'assessed':
+        return 0
     return exit_status('dispatch' if 'code' in out else 'protocol', out['outcome'])
 
 

@@ -34,13 +34,27 @@ python3 tests/probe_humanlayer.py manual --stage check --root /absolute/disposab
 
 The sealed private baseline checks authenticated publication, exact authoritative path, source/distinct-successor identity, sealed preparation/verification/acknowledgement, expected output and protected-file hash. `RECORD.result.json` retains results and outstanding manual checks. Failed checks preserve checkpoint and evidence and never create replacement sessions. `--fixture-only` cannot be upgraded to live evidence. Review launch evidence for no inherited history and the UI for understandable saved/resumed status, then retain a redacted record in `docs/research/humanlayer-manual-continuation.md`.
 
+## Capability Assessment
+
+Read-only inspection is available independently of manual dispatch:
+
+```sh
+python3 skills/session-handoff/hooks/humanlayer_adapter.py capabilities --root /absolute/worktree --task-id TASK
+python3 tests/probe_humanlayer.py capabilities --help
+```
+
+The assessment separates manual identity prerequisites from observation and automatic-transition capabilities, with per-operation refusal reasons and bounded evidence references. `outcome: assessed` (exit 0) means inspection completed, not automatic support or successful continuation. Manual availability does not bypass authorization, publication or hold checks. Unknown usage is `null`, never zero; metadata claims and `HANDOFF_AUTO=1` cannot enable automatic capabilities. No ledger writes, instruction sends, launches, hydration, log scraping or host-setting changes occur.
+
+The capability probe requires root/task/session/workspace/host bindings, a new private evidence-output path, recorded model/time/cost limits, and either explicit `--live --disposable-task` or `--fixture-only`. Its collection target is one completed call, one lifecycle event and one instruction, but collection currently refuses with `host-contract-unavailable` and exit 1 because the supported semantics are not established. It can record metadata-only diagnostic evidence, never a successful live trace; fixture records cannot be upgraded or overwritten. No disposable live probe was run during implementation. See the [capability evidence and exact upstream dependencies](research/humanlayer-capability-trace.md) before attempting further integration.
+
 ## Capability Limits
 
-| Capability | Phase 1 support |
+| Capability | Current support |
 | --- | --- |
 | Explicit save and read-only retrieval | Implemented; fixture tested |
 | Exact authorized continuation in a manually opened distinct session | Implemented; live/UI acceptance pending |
-| Last-call usage, lifecycle hooks and pressure instruction delivery | Not implemented or proven |
-| Automatic launch, source quiescence, effective settings preservation and uncertain-request reconciliation | Not implemented or proven |
+| Read-only capability assessment and bounded probe refusal | Implemented; fixture tested, not live capability proof |
+| Last-call usage, lifecycle hooks and pressure instruction delivery | Unavailable: upstream usage/reset/order and consumption contracts required |
+| Automatic launch, source quiescence, effective settings preservation and uncertain-request reconciliation | Unavailable: upstream transition contracts required; creation help alone is insufficient |
 
 Read-only host discovery confirmed current CodeLayer/Codex session and task workspace/root metadata; it was not a continuation probe. The reported missing `LAUNCH.md` read has no matching reference in kit skills, tests, docs, README or SPEC. It remains an external observation, not a confirmed Phase 1 defect or reason to add that file.
