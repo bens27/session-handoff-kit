@@ -27,11 +27,22 @@ class HumanLayerTests(unittest.TestCase):
                         RIPTIDE_DAEMON_EXPECTED_IDENTITY=json.dumps(dict(hostId='host')),
                         CONTEXT_WATCH_LOG='0', CONTEXT_WATCH_RESUME_LOG='0', CONTEXT_WATCH_JEV='0')
         self.rows = [self.row('source'), self.row('successor')]
+        self.task_row = dict(id='task', workspace_id='workspace', default_working_directory=str(self.root))
+        self.events = []
+        self.event_mode = ''
         self.host = self.home / 'host.json'
+        self.host_log = self.home / 'host-calls.jsonl'
         self.fake = self.home / 'humanlayer'
-        self.fake.write_text('#!' + sys.executable + '\nimport json,sys\nfrom pathlib import Path\n'
-                             'assert sys.argv[1:3] == ["api", "sync"] and sys.argv[3] in ("sessions", "tasks")\n'
+        self.fake.write_text('#!' + sys.executable + '\nimport json,sys,time\nfrom pathlib import Path\n'
+                             'assert sys.argv[1:3] == ["api", "sync"] and sys.argv[3] in ("sessions", "tasks", "conversation-events")\n'
+                             'with Path(__file__).with_name("host-calls.jsonl").open("a") as log: log.write(json.dumps(sys.argv[1:])+"\\n")\n'
                              'data=json.loads(Path(__file__).with_name("host.json").read_text())\n'
+                             'mode=data.get("event_mode", "") if sys.argv[3] == "conversation-events" else ""\n'
+                             'if mode == "timeout": time.sleep(60)\n'
+                             'if mode == "oversize": print("x"*1000001); sys.exit(0)\n'
+                             'if mode == "malformed": print("NOT JSON SECRET"); sys.exit(0)\n'
+                             'if mode == "nested": print("["*2000+"0"+"]"*2000); sys.exit(0)\n'
+                             'if mode == "failure": print("SECRET", file=sys.stderr); sys.exit(1)\n'
                              'print(json.dumps(data[sys.argv[3]]))\n')
         self.fake.chmod(0o700)
         self.env['PATH'] = str(self.home) + os.pathsep + self.env['PATH']
@@ -40,19 +51,180 @@ class HumanLayerTests(unittest.TestCase):
         return dict(id=session, task_id='task', host_id='host', working_directory=str(self.root),
                     coding_agent='codelayer', provider='codex', status='running', **extra)
 
-    def call(self, request, session='source', operation='dispatch'):
+    def call(self, request, session='source', operation='dispatch', collect=False, binding=None):
         self.host.write_text(json.dumps(dict(sessions=dict(rows=self.rows), tasks=dict(rows=[
-            dict(id='task', workspace_id='workspace', default_working_directory=str(self.root))]))))
+            self.task_row]),
+            **{'conversation-events': dict(rows=self.events), 'event_mode': self.event_mode})))
         env = dict(self.env)
         if session is None:
             env.pop('HUMANLAYER_SESSION_ID', None)
         else:
             env['HUMANLAYER_SESSION_ID'] = session
+        binding = binding or dict(session_id='source', workspace_id='workspace', host_id='host')
+        args = (['--collect-snapshots'] + [arg for key, value in binding.items()
+                                         for arg in ('--' + key.replace('_', '-'), value)]) if collect else []
         p = subprocess.run([sys.executable, '-B', str(ADAPTER), operation, '--root', str(self.root),
-                            '--task-id', 'task', '--input', '-'], input=json.dumps(request),
+                            '--task-id', 'task', '--input', '-', *args], input=json.dumps(request),
                            cwd=self.root, env=env, text=True, capture_output=True, timeout=30)
         self.assertTrue(p.stdout.strip(), p.stderr)
         return p.returncode, json.loads(p.stdout)
+
+    def test_snapshot_collection_projects_real_fields_without_certifying_call_semantics(self):
+        self.rows[0].update(context_window_tokens=98275, context_window_limit=258400,
+                            is_compacting=False, model='gpt-6.1-sol', effort='medium',
+                            permissions_mode='bypass', fast_mode=False,
+                            model_usage={'secret-accounting': 'must-not-export'})
+        self.events = [dict(id='event', session_id='source', task_id='task', event_type='message',
+                            role='assistant', input_tokens=None, output_tokens=None, run_index=None,
+                            created_at='1796692189294', content='PRIVATE CONVERSATION',
+                            tool_input_json={'token': 'SECRET'})]
+        code, out = self.call({}, operation='capabilities', collect=True)
+        self.assertEqual(code, 0, out)
+        snapshots = out['snapshots']
+        self.assertEqual(snapshots['outcome'], 'collected')
+        self.assertEqual(snapshots['context']['context_window_tokens'], 98275)
+        self.assertEqual(snapshots['context']['context_window_limit'], 258400)
+        self.assertIs(snapshots['context']['is_compacting'], False)
+        self.assertTrue(snapshots['context']['available'])
+        self.assertEqual(snapshots['settings']['model'], 'gpt-6.1-sol')
+        self.assertIs(snapshots['settings']['fast_mode'], False)
+        self.assertEqual(snapshots['events']['rows'][0]['id'], 'event')
+        self.assertIsNone(snapshots['events']['rows'][0]['input_tokens'])
+        self.assertFalse(out['observation']['available'])
+        self.assertIsNone(out['observation']['occupancy_tokens'])
+        self.assertFalse(out['automatic_enabled'])
+        self.assertNotIn('PRIVATE', json.dumps(out))
+        self.assertNotIn('SECRET', json.dumps(out))
+        self.assertNotIn('secret-accounting', json.dumps(out))
+        calls = [json.loads(line) for line in self.host_log.read_text().splitlines()]
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[-1][:5], ['api', 'sync', 'conversation-events', '--session-id', 'source'])
+        self.assertEqual(calls[-1][5:7], ['--limit', '6'])
+        self.assertEqual(json.loads(calls[-1][8]), dict(field=['created_at'], direction='desc', nulls='last'))
+        self.assertFalse((self.root / '.handoffs').exists())
+
+    def test_snapshot_collection_is_opt_in_and_checks_all_bindings_before_event_reads(self):
+        self.call({'collect_snapshots': True}, operation='capabilities')
+        self.assertEqual(len(self.host_log.read_text().splitlines()), 2)
+        for field in ('session_id', 'workspace_id', 'host_id'):
+            with self.subTest(field=field):
+                binding = dict(session_id='source', workspace_id='workspace', host_id='host')
+                binding[field] = 'foreign'
+                code, out = self.call({}, operation='capabilities', collect=True, binding=binding)
+                self.assertEqual((code, out['reason']), (1, 'snapshot-binding-mismatch'))
+        code, out = self.call({}, operation='capabilities', collect=True,
+                              binding=dict(session_id='source', host_id='host'))
+        self.assertEqual((code, out['reason']), (1, 'snapshot-binding-required'))
+        self.rows[0]['working_directory'] = str(self.home)
+        _, out = self.call({}, operation='capabilities', collect=True)
+        self.assertEqual(out['snapshots']['outcome'], 'unavailable')
+        calls = [json.loads(line) for line in self.host_log.read_text().splitlines()]
+        self.assertNotIn('conversation-events', [c[2] for c in calls])
+
+    def test_snapshot_unknown_and_malformed_fields_never_become_zero_or_defaults(self):
+        for values in ({}, dict(context_window_tokens=True, context_window_limit='258400',
+                                is_compacting=0, model='', effort=[], fast_mode=1, permissions_mode=None),
+                       dict(context_window_tokens=-1, context_window_limit=0)):
+            with self.subTest(values=values):
+                self.rows[0] = self.row('source', **values)
+                _, out = self.call({}, operation='capabilities', collect=True)
+                snapshots = out['snapshots']
+                self.assertIsNone(snapshots['context']['context_window_tokens'])
+                self.assertIsNone(snapshots['context']['context_window_limit'])
+                self.assertIsNone(snapshots['context']['is_compacting'])
+                self.assertFalse(snapshots['context']['available'])
+                self.assertIsNone(snapshots['settings']['model'])
+                self.assertIsNone(snapshots['settings']['fast_mode'])
+                self.assertIn('permissions_mode', snapshots['settings']['unavailable_fields'])
+                self.assertFalse(out['observation']['available'])
+        self.rows[0] = self.row('source', context_window_tokens=300, context_window_limit=200,
+                                is_compacting=True)
+        _, out = self.call({}, operation='capabilities', collect=True)
+        self.assertFalse(out['snapshots']['context']['available'])
+        self.assertIsNone(out['observation']['occupancy_tokens'])
+
+    def test_snapshot_event_failures_are_partial_bounded_and_never_retried(self):
+        self.rows[0].update(context_window_tokens=98275, context_window_limit=258400, is_compacting=False)
+        for mode in ('malformed', 'nested', 'failure', 'oversize', 'timeout'):
+            with self.subTest(mode=mode):
+                self.event_mode = mode
+                self.host_log.unlink(missing_ok=True)
+                code, out = self.call({}, operation='capabilities', collect=True)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(out['snapshots']['outcome'], 'partial')
+                self.assertEqual(out['snapshots']['context']['context_window_tokens'], 98275)
+                self.assertEqual(out['snapshots']['events']['rows'], [])
+                self.assertFalse(out['snapshots']['events']['available'])
+                self.assertEqual(out['snapshots']['events']['refusal']['reason'], 'host-evidence-unavailable')
+                self.assertNotIn('SECRET', json.dumps(out))
+                self.assertEqual(len(self.host_log.read_text().splitlines()), 3)
+                self.assertFalse(out['automatic_enabled'])
+
+    def test_snapshot_event_binding_duplicates_and_row_bound_fail_closed(self):
+        event = dict(id='event', session_id='source', task_id='task', created_at='1796692189294')
+        for events in ([dict(event, session_id='foreign')], [dict(event, task_id='foreign')],
+                       [dict(event, id=None)], [dict(event, id='x' * 201)],
+                       [event, event], [event] * 7, ['malformed']):
+            with self.subTest(events=events):
+                self.events = events
+                _, out = self.call({}, operation='capabilities', collect=True)
+                self.assertEqual(out['snapshots']['outcome'], 'partial')
+                self.assertFalse(out['snapshots']['events']['available'])
+                self.assertEqual(out['snapshots']['events']['rows'], [])
+                self.assertFalse(out['operations']['pressure_notice']['available'])
+
+    def test_nonnull_event_token_fields_are_still_only_snapshots(self):
+        self.events = [dict(id='event', session_id='source', task_id='task', input_tokens=123,
+                            output_tokens=45, run_index=2, created_at='1796692189294',
+                            capabilities={'live': True}, completed_call=True)]
+        _, out = self.call({}, operation='capabilities', collect=True)
+        self.assertEqual(out['snapshots']['events']['rows'][0]['input_tokens'], 123)
+        self.assertEqual(out['snapshots']['semantics'], dict(last_call_proven=False, reset_order_proven=False,
+                                                          instruction_consumption_proven=False))
+        self.assertIsNone(out['observation']['occupancy_tokens'])
+        self.assertFalse(out['automatic_transition']['available'])
+
+    def test_snapshot_null_workspace_is_explicit_not_an_omitted_binding(self):
+        self.task_row['workspace_id'] = None
+        binding = dict(session_id='source', workspace_id='null', host_id='host')
+        code, out = self.call({}, operation='capabilities', collect=True, binding=binding)
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out['snapshots']['identity']['workspace_id'])
+        self.host_log.unlink()
+        self.task_row.pop('workspace_id')
+        _, out = self.call({}, operation='capabilities', collect=True, binding=binding)
+        self.assertEqual(out['snapshots']['outcome'], 'unavailable')
+        self.assertFalse(out['manual']['available'])
+        self.assertEqual(len(self.host_log.read_text().splitlines()), 2)
+
+    def test_capability_probe_preserves_private_partial_evidence_and_rejects_symlinks(self):
+        self.host.write_text(json.dumps(dict(sessions=dict(rows=self.rows), tasks=dict(rows=[
+            dict(id='task', workspace_id='workspace')]), event_mode='malformed')))
+        record = self.home / 'partial.json'
+        args = [sys.executable, '-B', str(REPO / 'tests/probe_humanlayer.py'), 'capabilities',
+                '--root', str(self.root), '--task-id', 'task', '--session-id', 'source',
+                '--workspace-id', 'workspace', '--host-id', 'host', '--record', str(record),
+                '--limits', 'fixture only', '--fixture-only']
+        p = subprocess.run(args, env=self.env, cwd=self.root, text=True, capture_output=True, timeout=30)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual(out['outcome'], 'partial')
+        self.assertEqual(out['evidence_level'], 'fixture-only')
+        self.assertFalse(out['live_trace_proven'])
+        self.assertEqual(out['collected']['conversation_events'], 0)
+        self.assertEqual(json.loads(record.read_text()), out)
+        self.assertEqual(record.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn('SECRET', record.read_text())
+        self.assertFalse((self.root / '.handoffs').exists())
+        self.host_log.unlink()
+        record.unlink()
+        target = self.home / 'do-not-overwrite'
+        target.write_text('preserve')
+        record.symlink_to(target)
+        p = subprocess.run(args, env=self.env, cwd=self.root, text=True, capture_output=True, timeout=30)
+        self.assertEqual(p.returncode, 1)
+        self.assertFalse(self.host_log.exists())
+        self.assertEqual(target.read_text(), 'preserve')
 
     def test_capabilities_separate_manual_from_unsupported_automatic_operations(self):
         self.env['HANDOFF_AUTO'] = '1'
@@ -113,9 +285,9 @@ class HumanLayerTests(unittest.TestCase):
         self.assertFalse(out['manual']['available'])
         self.assertEqual(out['operations']['save']['refusals'][0]['reason'], 'identity-unavailable')
 
-    def test_capability_probe_requires_opt_in_and_never_claims_live_collection(self):
+    def test_capability_probe_collects_snapshots_with_opt_in_but_never_certifies_live(self):
         self.host.write_text(json.dumps(dict(sessions=dict(rows=self.rows), tasks=dict(rows=[
-            dict(id='task', workspace_id='workspace')]))))
+            dict(id='task', workspace_id='workspace')]), **{'conversation-events': dict(rows=[])})))
         record = self.home / 'capabilities.json'
         common = [sys.executable, str(REPO / 'tests/probe_humanlayer.py'), 'capabilities',
                   '--root', str(self.root), '--task-id', 'task', '--session-id', 'source',
@@ -129,13 +301,16 @@ class HumanLayerTests(unittest.TestCase):
         self.assertIn('--live --disposable-task', json.loads(missing.stdout)['action'])
         self.assertFalse(record.exists())
         result = probe('--fixture-only')
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         out = json.loads(result.stdout)
-        self.assertEqual(out['reason'], 'host-contract-unavailable')
+        self.assertEqual(out['outcome'], 'observed')
+        self.assertEqual(out['reason'], 'call-contract-unproven')
         self.assertEqual(out['evidence_level'], 'fixture-only')
-        self.assertEqual(out['collected'], {'completed_calls': 0, 'lifecycle_events': 0, 'instructions': 0})
+        self.assertEqual(out['collected'], {'completed_calls': 0, 'lifecycle_events': 0, 'instructions': 0,
+                                           'session_snapshots': 1, 'conversation_events': 0})
         self.assertFalse(out['live_trace_proven'])
         self.assertEqual(json.loads(record.read_text()), out)
+        self.assertEqual(record.stat().st_mode & 0o777, 0o600)
         before = record.read_bytes()
         repeated = probe('--live', '--disposable-task')
         self.assertNotEqual(repeated.returncode, 0)
@@ -146,9 +321,9 @@ class HumanLayerTests(unittest.TestCase):
         self.assertFalse(record.exists())
         # These flags still use the isolated fake host, not a live invocation.
         opted_in = probe('--live', '--disposable-task')
-        self.assertEqual(opted_in.returncode, 1, opted_in.stdout + opted_in.stderr)
+        self.assertEqual(opted_in.returncode, 0, opted_in.stdout + opted_in.stderr)
         opted_in_report = json.loads(opted_in.stdout)
-        self.assertEqual(opted_in_report['evidence_level'], 'metadata-only-not-live-trace')
+        self.assertEqual(opted_in_report['evidence_level'], 'host-snapshots-not-live-contract-proof')
         self.assertFalse(opted_in_report['live_trace_proven'])
         self.assertFalse(opted_in_report['assessment']['automatic_enabled'])
 

@@ -102,7 +102,9 @@ def run_capabilities(args):
     record = Path(args.record).absolute()
     if record.exists() or record.is_symlink():
         raise ValueError('Evidence output already exists; preserve it, never upgrade fixtures or retry collection implicitly.')
-    report = adapter.capabilities(args.root, args.task_id)
+    expected = dict(session_id=args.session_id, workspace_id=None if args.workspace_id == 'null' else args.workspace_id,
+                    host_id=args.host_id)
+    report = adapter.capabilities(args.root, args.task_id, collect=True, expected=expected)
     observed = report['manual']['identity']
     if not report['manual']['available']:
         raise ValueError('Manual identity unavailable; inspect adapter capabilities before probing.')
@@ -112,11 +114,13 @@ def run_capabilities(args):
             expected = None
         if observed[field] != expected:
             raise ValueError('Disposable-task binding differs at ' + field)
-    result = dict(outcome='blocked', reason='host-contract-unavailable',
-                  evidence_level='fixture-only' if args.fixture_only else 'metadata-only-not-live-trace',
+    snapshots = report['snapshots']
+    result = dict(outcome='observed' if snapshots['outcome'] == 'collected' else 'partial', reason='call-contract-unproven',
+                  evidence_level='fixture-only' if args.fixture_only else 'host-snapshots-not-live-contract-proof',
                   live_trace_proven=False, assessment=report, limits=args.limits[:500],
-                  collected=dict(completed_calls=0, lifecycle_events=0, instructions=0),
-                  action='No supported usage/lifecycle/delivery contract established. Obtain upstream schema and semantics before implementing live collection; no launch or send attempted.')
+                  collected=dict(completed_calls=0, lifecycle_events=0, instructions=0,
+                                 session_snapshots=1, conversation_events=len(snapshots['events']['rows'])),
+                  action='Host snapshots only, not proven last-call occupancy, reset ordering or instruction consumption. Automatic operations remain unavailable; no launch or send attempted.')
     # Exclusive creation prevents replacing evidence, including through a final symlink.
     fd = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as output:
@@ -139,7 +143,7 @@ def main():
     manual.add_argument('--disposable-task', action='store_true', help='Explicit confirmation that this task/worktree is disposable')
     for name in ('protected', 'expected-output', 'expected-text', 'limits', 'checkpoint'):
         manual.add_argument('--' + name)
-    capabilities = sub.add_parser('capabilities', description='Read-only assessment on an explicitly identified disposable task. Bounds: at most two exact-ID metadata queries, two rows each, 20 seconds and 1MB response-read each. Target trace: one completed call, one lifecycle event, one instruction; collection is BLOCKED pending supported host contracts, so all collected counts remain zero. No polling, hydration, sends, launches or retries. Fixture input cannot certify live provenance.')
+    capabilities = sub.add_parser('capabilities', description='Read-only snapshots on an explicitly identified disposable task. Bounds: two exact-ID metadata queries (two rows each) and one latest-event query (six rows), 20 seconds and 1MB response bytes per query. Observed context/settings and projected events are not last-call occupancy or a proven lifecycle trace. Completed-call/lifecycle/instruction counts remain zero. Exit 0 means snapshots observed, 1 means partial or failed collection. No polling, hydration, sends, launches or retries. Fixture input cannot certify live provenance.')
     for name in ('root', 'task-id', 'session-id', 'workspace-id', 'host-id', 'record', 'limits'):
         capabilities.add_argument('--' + name, required=True,
                                   help='Use null for no workspace' if name == 'workspace-id' else None)
@@ -153,7 +157,7 @@ def main():
     except (OSError, ValueError, KeyError, TypeError) as exc:
         result = dict(outcome='failed', action=str(exc)[:500] + ' Preserve checkpoint and evidence; never launch replacement sessions automatically.')
     print(json.dumps(result))
-    return int(result['outcome'] in ('failed', 'blocked'))
+    return int(result['outcome'] in ('failed', 'blocked', 'partial'))
 
 
 if __name__ == '__main__':

@@ -6,7 +6,7 @@ Phase 1 implements on-request save and manual exact continuation. Live/UI accept
 
 Use the complete skill folder or checkout, Python 3 and the authenticated `humanlayer` CLI. No hook activation or trust changes are required. Follow [the agent branch](../skills/session-handoff/branches/humanlayer.md) for request JSON and commands.
 
-Each operation compares host-injected `HUMANLAYER_SESSION_ID`, unexpired `HUMANLAYER_SESSION_EXPIRES` and `RIPTIDE_DAEMON_EXPECTED_IDENTITY.hostId` with fresh `humanlayer api sync sessions` and `tasks` queries. Queries use exact ID filters, a two-row limit, a 20-second timeout and a 1MB response-read bound. The current row must be running CodeLayer/Codex on the intended task/host and accessible canonical worktree. Workspace identity comes from the task row (including null for tasks without a workspace), not an omitted session workspace. This cross-check is not protection against a same-user process deliberately forging environment or the host CLI. IDs copied from prose are insufficient.
+Each operation compares host-injected `HUMANLAYER_SESSION_ID`, unexpired `HUMANLAYER_SESSION_EXPIRES` and `RIPTIDE_DAEMON_EXPECTED_IDENTITY.hostId` with fresh `humanlayer api sync sessions` and `tasks` queries. Queries use exact ID filters, a two-row limit, a 20-second timeout and a 1MB response-byte bound enforced during pipe reads, without spooling arbitrary output to disk. The current row must be running CodeLayer/Codex on the intended task/host and accessible canonical worktree. Workspace identity comes from the task row (explicit null for tasks without a workspace); an omitted workspace field is unknown and refuses binding. This cross-check is not protection against a same-user process deliberately forging environment or the host CLI. IDs copied from prose are insufficient.
 
 The adapter derives a session-specific terminal and binds `HANDOFF_SESSION_ID` only in child processes with automatic transitions disabled. It never manufactures `CODEX_THREAD_ID`. Conflicting inherited native/kit identity refuses the operation. Manual binding is not evidence for automatic adoption.
 
@@ -45,7 +45,29 @@ python3 tests/probe_humanlayer.py capabilities --help
 
 The assessment separates manual identity prerequisites from observation and automatic-transition capabilities, with per-operation refusal reasons and bounded evidence references. `outcome: assessed` (exit 0) means inspection completed, not automatic support or successful continuation. Manual availability does not bypass authorization, publication or hold checks. Unknown usage is `null`, never zero; metadata claims and `HANDOFF_AUTO=1` cannot enable automatic capabilities. No ledger writes, instruction sends, launches, hydration, log scraping or host-setting changes occur.
 
-The capability probe requires root/task/session/workspace/host bindings, a new private evidence-output path, recorded model/time/cost limits, and either explicit `--live --disposable-task` or `--fixture-only`. Its collection target is one completed call, one lifecycle event and one instruction, but collection currently refuses with `host-contract-unavailable` and exit 1 because the supported semantics are not established. It can record metadata-only diagnostic evidence, never a successful live trace; fixture records cannot be upgraded or overwritten. No disposable live probe was run during implementation. See the [capability evidence and exact upstream dependencies](research/humanlayer-capability-trace.md) before attempting further integration.
+### Opt-In Snapshot Collection
+
+The adapter's explicit collection flag adds context/settings snapshots and a latest-event projection. Bind it to the independently observed current session, workspace and host; use `null` only for an explicitly workspace-less task:
+
+```sh
+python3 skills/session-handoff/hooks/humanlayer_adapter.py capabilities --root /absolute/worktree --task-id TASK --collect-snapshots --session-id SESSION --workspace-id WORKSPACE --host-id HOST
+```
+
+The normal assessment does not read events. Collection uses the same two metadata queries, then one `humanlayer api sync conversation-events --session-id SESSION --limit 6 --sorts '{"field":["created_at"],"direction":"desc","nulls":"last"}'`. There is no polling or retry. Every query has a 20-second deadline and a 1,000,000-byte response limit; on timeout/overflow the adapter terminates its own query process group on POSIX. This implementation is tested on the installed macOS host; Windows pipe-selector support is not established.
+
+`snapshots.context` contains validated host-reported `context_window_tokens`, `context_window_limit` and `is_compacting`, not normalized last-call occupancy. Missing/malformed values remain null; `available` is false if required context fields are unknown or the reported count exceeds the limit. Settings retain observed agent/provider/model/resolved-model/effort/permissions/fast-mode fields, with `unavailable_fields` rather than inferred defaults. An explicit valid zero count or false flag is retained as reported, not inferred from missing data.
+
+Event evidence is a whitelist of IDs, task/session binding, event type/role, tool linkage/name, token/run-index fields and timestamps. It excludes conversation content, tool arguments/results, account identifiers and cumulative `model_usage`. Missing or invalid token fields remain null. Foreign, missing/overlong/duplicate event identities, malformed responses and excessive rows make events unavailable without retaining suspect rows. Event-query failure retains the valid session snapshot as `snapshots.outcome: partial`; the adapter assessment still exits 0 to mean assessment completed. These separately read snapshots are not atomic and `observed_at` is the collector's clock, not a verified usage-freshness timestamp.
+
+To retain private evidence on a designated disposable task, run from that source's own host-injected environment while it is running:
+
+```sh
+python3 tests/probe_humanlayer.py capabilities --root /absolute/disposable-worktree --task-id TASK --session-id SESSION --workspace-id WORKSPACE --host-id HOST --record /private/new-evidence.json --limits 'Record model and supported time/cost limits, or explicitly unavailable' --live --disposable-task
+```
+
+The probe exclusively creates a mode-0600 file and refuses existing output or final symlinks before querying. `outcome: observed` / exit 0 means the snapshot reads completed, even if individual fields are unavailable; `partial` / exit 1 preserves the session snapshot and bounded event failure diagnostic. Binding/identity failures exit 1 without creating a record. The result separately counts session snapshots and persisted conversation events; completed-call, lifecycle and instruction counts remain zero. `live_trace_proven` is always false, including with `--live`. Those flags authorize read-only collection, not an attestation of the CLI's authenticity or permission to send a message. `--fixture-only` remains explicitly labeled and cannot overwrite or upgrade an earlier record. No disposable live probe was run for this implementation slice.
+
+Automatic pressure and transition availability remain false, and `observation.occupancy_tokens` remains null even if snapshots contain numeric usage. A controlled call/nonce-delivery experiment and verified last-call/reset/order semantics are still required. See the [capability evidence and exact next experiment prerequisites](research/humanlayer-capability-trace.md) before attempting further integration.
 
 ## Capability Limits
 
@@ -53,8 +75,8 @@ The capability probe requires root/task/session/workspace/host bindings, a new p
 | --- | --- |
 | Explicit save and read-only retrieval | Implemented; fixture tested |
 | Exact authorized continuation in a manually opened distinct session | Implemented; live/UI acceptance pending |
-| Read-only capability assessment and bounded probe refusal | Implemented; fixture tested, not live capability proof |
-| Last-call usage, lifecycle hooks and pressure instruction delivery | Unavailable: upstream usage/reset/order and consumption contracts required |
+| Read-only capability assessment and opt-in bounded snapshot collector | Implemented; fixture tested, not live capability proof |
+| Last-call usage, lifecycle hooks and pressure instruction delivery | Unavailable: host context gauges exist, but call/reset/order and consumption semantics remain unproven |
 | Automatic launch, source quiescence, effective settings preservation and uncertain-request reconciliation | Unavailable: upstream transition contracts required; creation help alone is insufficient |
 
 Read-only host discovery confirmed current CodeLayer/Codex session and task workspace/root metadata; it was not a continuation probe. The reported missing `LAUNCH.md` read has no matching reference in kit skills, tests, docs, README or SPEC. It remains an external observation, not a confirmed Phase 1 defect or reason to add that file.

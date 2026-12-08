@@ -503,7 +503,7 @@ new-chat prompt before insertion.
 
 On-request checkpoint save and manual fresh-session exact continuation have a dedicated [agent branch](skills/session-handoff/branches/humanlayer.md). See [setup, identity and the disposable probe](docs/humanlayer.md). The adapter cross-checks current HumanLayer metadata and reuses authenticated publication plus exact prepare/verify/acknowledge; it neither requires `CODEX_THREAD_ID` nor enables global hooks.
 
-Live manual/UI acceptance is [pending](docs/research/humanlayer-manual-continuation.md). Pressure telemetry, lifecycle instruction delivery and automatic session replacement remain unimplemented. Fixture success is not fresh-context proof. Native HumanLayer transcript handoff and standalone `codex-auto` are separate workflows.
+Live manual/UI acceptance is [pending](docs/research/humanlayer-manual-continuation.md). An opt-in bounded read-only collector can retain host context/settings snapshots and latest-event projections; these are not proven last-call occupancy or lifecycle delivery. Automatic pressure actions and session replacement remain unimplemented. Fixture success is not fresh-context proof. Native HumanLayer transcript handoff and standalone `codex-auto` are separate workflows.
 
 ## Configuration (hook environments)
 
