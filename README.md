@@ -499,6 +499,12 @@ date, and description rather than asking the model to invent an age. The
 Chrome/Edge extension also injects a real computed timestamp into its default
 new-chat prompt before insertion.
 
+### HumanLayer CodeLayer/Codex: Manual Only
+
+On-request checkpoint save and manual fresh-session exact continuation have a dedicated [agent branch](skills/session-handoff/branches/humanlayer.md). See [setup, identity and the disposable probe](docs/humanlayer.md). The adapter cross-checks current HumanLayer metadata and reuses authenticated publication plus exact prepare/verify/acknowledge; it neither requires `CODEX_THREAD_ID` nor enables global hooks.
+
+Live manual/UI acceptance is [pending](docs/research/humanlayer-manual-continuation.md). Pressure telemetry, lifecycle instruction delivery and automatic session replacement remain unimplemented. Fixture success is not fresh-context proof. Native HumanLayer transcript handoff and standalone `codex-auto` are separate workflows.
+
 ## Configuration (hook environments)
 
 The watcher measures **window occupancy** — everything the next call will

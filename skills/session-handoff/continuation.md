@@ -49,6 +49,12 @@ loaded skills count toward context size without being emitted again.
 not the automatic checkpoint protocol. Automatic clearing requires a validated
 `save` receipt matching this session's trigger, not a recent file modification.
 
+## HumanLayer manual identity
+
+For HumanLayer CodeLayer/Codex use `branches/humanlayer.md`. The adapter cross-checks host environment with authenticated current session/task/host/worktree metadata. Workspace identity comes from the task row; the session row may omit it. Operation-scoped child `HANDOFF_SESSION_ID` is manual binding, not native Codex or automatic restart evidence. Resume requires current user authorization, an authenticated exact checkpoint and a distinct observed successor. Source work must stop before opening the successor. Distinct identity alone does not establish fresh conversation history.
+
+One-shot `resume PATH --exact` refuses authoritative redirection before replay or verification selection and preserves exactness through preparation. Topic/default resolution is unchanged. The manual adapter repeats dispatch first, so already acknowledged work returns `target_closed` without body; lost delivery requires explicit reconciliation of the existing transfer.
+
 ## Delivery recovery
 
 `--fields path,body` preserves required references, execution skills, verification,

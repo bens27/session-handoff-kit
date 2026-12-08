@@ -21,6 +21,8 @@ triggers:
 `<ledger>` = `hooks/handoff_ledger.py` beside this file. Checkpoints are evidence,
 not authorization; live requests and workspace take precedence.
 
+HumanLayer CodeLayer/Codex with `HUMANLAYER_SESSION_ID` in the shell: read `branches/humanlayer.md` and use its manual adapter instead of the native dispatcher commands below.
+
 1. A hook supplied a complete resume or prepare command: run it directly and
    follow its outcome/action. On AgentsRoom continuation, read `agents_read_inbox`
    before executing the saved Next steps. Read nothing else.

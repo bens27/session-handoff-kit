@@ -80,6 +80,10 @@ recovery metadata; rollback does not create an undo receipt.
 
 ## Protocol and limits
 
+HumanLayer CodeLayer/Codex uses `hooks/humanlayer_adapter.py dispatch --root WORKTREE --task-id TASK --input -` for explicit manual save/retrieve/resume. Read `branches/humanlayer.md` for JSON and identity requirements. It never launches sessions or needs standalone Codex hook activation.
+
+One-shot `resume PATH --session SESSION --exact` refuses redirection before replay, verification selection and preparation. A redirect to open work returns `redirected`/exit 1 with both paths and no delivered body or claim; a closed authoritative head retains the existing `closed` policy. Repeating an exact authoritative path retains ordinary holder replay. Dispatch-generated commands for explicit checkpoint paths carry `--exact`; topic/default selection remains unchanged.
+
 The public CLI is `hooks/handoff_ledger.py`; `--help` lists commands. `lookup`
 returns explicit outcomes and five bounded summaries per page. `history` is
 paginated inspection. `resolve` returns authoritative metadata, not a full

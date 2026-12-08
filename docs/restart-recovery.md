@@ -4,6 +4,10 @@
 scanning `.handoffs/restart/`. Request IDs are deterministic per checkpoint;
 existing dispatch evidence must survive every blocked or skipped result.
 
+## HumanLayer Manual Recovery
+
+CodeLayer/Codex manual continuation uses [the HumanLayer adapter](humanlayer.md), not automatic intent adoption. It never launches a session. Missing host evidence, holds, foreign-live owners, pending automatic intents, changed publication or fingerprints leave recoverable state. Preserve checkpoint/intent evidence and reconcile the refusal before retrying; do not clear pending state to force a fresh resume. A distinct session ID is not proof of history-free launch. Lost output after acknowledgement requires reconciliation of the existing transfer, not another successor. Automatic HumanLayer launch/recovery remains outside this milestone.
+
 ## Unrelated foreign roots
 
 A readable record for another canonical absolute root is skipped only when it

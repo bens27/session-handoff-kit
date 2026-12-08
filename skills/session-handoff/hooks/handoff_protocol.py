@@ -1963,12 +1963,27 @@ def attach_staleness(root, result):
     return result
 
 
-def replay_transfer(root, session, target):
+def exact_resume_refusal(root, target):
+    resolved = ledger.resolve(target, root)
+    path = resolved.get('authoritative')
+    if path and os.path.isfile(target) and os.path.realpath(target) != os.path.realpath(path):
+        status = resolved['chain'][-1]['status']
+        return dict(outcome='closed' if status not in ('open', 'unpublished') else 'redirected',
+                    stage='selection', requested_path=str(target), path=path, redirected=True,
+                    action='The exact checkpoint is no longer authoritative. Inspect the reported path and ask before selecting different work.')
+    return None
+
+
+def replay_transfer(root, session, target, exact=False):
     resolved = ledger.resolve(target, root)
     path = resolved.get('authoritative')
     if not path:
         return None
     with ledger.locked(path):
+        if exact:
+            refusal = exact_resume_refusal(root, target)
+            if refusal:
+                return refusal
         if ledger.resolve(path, root)['authoritative'] != path:
             return None  # A successor may have published while waiting for this lock.
         fm = Record.load(path).fm
@@ -1996,8 +2011,8 @@ def replay_transfer(root, session, target):
 
 
 def resume(root, session, target=None, budget=PACKAGE_BYTES, confirm_verify=False,
-           catalog=None, reuse_receipt=None, legacy_next_step=False):
-    result = _resume(root, session, target, budget, confirm_verify, catalog, reuse_receipt, legacy_next_step)
+           catalog=None, reuse_receipt=None, legacy_next_step=False, exact=False):
+    result = _resume(root, session, target, budget, confirm_verify, catalog, reuse_receipt, legacy_next_step, exact)
     if 'workspace' not in result and result.get('outcome') != 'none':
         # Every outcome owes the subagent report (G25), so a successor stopped
         # anywhere still knows which builders run and does not relaunch them.
@@ -2011,7 +2026,7 @@ def resume(root, session, target=None, budget=PACKAGE_BYTES, confirm_verify=Fals
 
 
 def _resume(root, session, target=None, budget=PACKAGE_BYTES, confirm_verify=False,
-            catalog=None, reuse_receipt=None, legacy_next_step=False):
+            catalog=None, reuse_receipt=None, legacy_next_step=False, exact=False):
     """Select, prepare --execute, verify and acknowledge in one call; stop at the first failing stage."""
     root = handoff_identity.project_root(root)
     prune_transfer_payloads(root)
@@ -2048,7 +2063,11 @@ def _resume(root, session, target=None, budget=PACKAGE_BYTES, confirm_verify=Fal
                                     for h in found['items']])
     elif not ledger.resolve(target, root)['authoritative']:
         return dict(outcome='none', action='No handoff matches %r. Use lookup to inspect and explicitly select other saved work; native conversation recovery is independent.' % target[:200])
-    replay = replay_transfer(root, session, target)
+    if exact:
+        refusal = exact_resume_refusal(root, target)
+        if refusal:
+            return refusal
+    replay = replay_transfer(root, session, target, exact=exact)
     if replay:
         if replay.get('outcome') == 'resumed':
             attach_staleness(root, replay)  # outside the ledger lock: may hit the network
@@ -2073,7 +2092,7 @@ def _resume(root, session, target=None, budget=PACKAGE_BYTES, confirm_verify=Fal
             result = dict(outcome='blocked', action=str(exc)[:500] + '; the handoff stays recoverable. Resolve this, then rerun resume.')
         return None if result['outcome'] in ((success,) if isinstance(success, str) else success) else dict(result, stage=name), result
     failed, prepared = stage('prepare', lambda: prepare(target, root, session, execute=True, budget=budget,
-                                                       catalog=catalog, reuse_receipt=reuse_receipt), 'prepared')
+                                                       catalog=catalog, reuse_receipt=reuse_receipt, exact=exact), 'prepared')
     if failed:
         return failed
     path = prepared['path']
@@ -2463,6 +2482,7 @@ def cli(argv):
     resume_p = sub.add_parser('resume', description='Select, prepare, verify and acknowledge a handoff in one call; the result says what to do next.')
     resume_p.add_argument('target', nargs='?', help='Topic or path; default: the handoff lookup selects')
     resume_p.add_argument('--root', default='.')
+    resume_p.add_argument('--exact', action='store_true', help='Refuse path redirection before replay, verification selection or preparation')
     resume_p.add_argument('--session', help='Default: $HANDOFF_SESSION_ID, else the session the hooks recorded for this terminal')
     resume_p.add_argument('--budget-bytes', type=int, default=PACKAGE_BYTES, help='Recommended package size in bytes; advisory only')
     resume_p.add_argument('--confirm-verify', action='store_true', help='The user approved running the verify command of a checkpoint this machine did not save')
@@ -2619,7 +2639,7 @@ def cli(argv):
         elif a.command == 'resume':
             catalog = load_state_json(a.catalog) if a.catalog else None
             result = resume(a.root, a.session, a.target, a.budget_bytes, a.confirm_verify, catalog,
-                            a.reuse_receipt, a.legacy_next_step or 'next_step' in ledger._split_csv(a.fields or ''))
+                            a.reuse_receipt, a.legacy_next_step or 'next_step' in ledger._split_csv(a.fields or ''), a.exact)
         elif a.command == 'save':
             request = a.request_id or hashlib.sha256(json.dumps(draft, sort_keys=True).encode()).hexdigest()[:32]
             result = save(a.root, a.session, request, draft)

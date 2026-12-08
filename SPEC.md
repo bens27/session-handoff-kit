@@ -1306,6 +1306,14 @@ Retrieval caches delivery metadata without claiming or mutating the checkpoint.
 
 ### 7.3c Lifecycle dispatcher
 
+**HumanLayer manual binding and exact paths.**
+
+The manual `humanlayer_adapter.py dispatch --root WORKTREE --task-id TASK --input -` boundary targets CodeLayer/Codex only. It matches host-injected current session ID, environment expiry and local host against fresh authenticated session/task metadata. Task workspace identity and the canonical accessible session worktree are checked separately; missing or contradictory evidence refuses the operation. Prose IDs cannot replace observed current identity. `HANDOFF_SESSION_ID` and a session-specific terminal are scoped to child protocol commands with automatic transitions disabled. No native Codex identity or automatic adoption evidence is manufactured.
+
+Manual resume requires current user authorization, an exact authenticated publication for this worktree, an independently queried source on the same task/host/root and a distinct current session. Dispatch still gates holds, live foreign owners and pending automatic intents before one-shot resume. Untrusted publications are refused without running verification. Repeated closed-target requests deliver no body. The adapter launches no sessions: the person stops source work and opens the fresh successor. Distinct IDs and local receipts do not prove history-free startup; live acceptance requires separate launch/UI evidence.
+
+Dispatch-generated commands for explicit checkpoint paths preserve exactness with `resume --exact` or `prepare --exact`. One-shot resume checks redirection before replay and verification selection, rechecks under the replay lock and passes exactness into preparation. Supersession after command generation cannot silently choose newer work. Default/topic resolution, closed-head policy, synthetic-identity refusal and fingerprint validation remain unchanged. Manual receipts do not prove automatic pressure protection or replacement.
+
 `handoff_ledger.py dispatch --input -` takes one JSON request with the keys
 `operation`, `prompt`, `target`, `topic`, `session`, `authorization`,
 `override`, `host`, `request_id`, `reuse` and `expect`. Unknown keys give

@@ -54,6 +54,32 @@ class ResumeCliTests(unittest.TestCase):
             self.assertEqual(out['outcome'], 'resumed', out)
             self.assertEqual(out['next_step'], '1. FIRST\n2. second', heading)
 
+    def test_exact_resume_refuses_redirect_before_verification_or_replay(self):
+        old = self.save()
+        code, saved = self.run_cli('save', '.', '--session', 'old', '--request-id', 'replacement',
+                                   input=json.dumps(dict(topic='work', description='Replacement', body=BODY,
+                                                         predecessor=old, verify='touch must-not-run')))
+        self.assertEqual(code, 0, saved)
+        new = saved['path']
+        for resumed in (False, True):
+            if resumed:
+                self.assertEqual(self.run_cli('resume', new, '--session', 'receiver')[0], 0)
+                (self.root / 'must-not-run').unlink()
+            before = {p: p.read_bytes() for p in (Path(old), Path(new))}
+            code, out = self.run_cli('resume', old, '--session', 'receiver', '--exact')
+            self.assertEqual(code, 0 if out['outcome'] == 'closed' else 1, out)
+            self.assertIn(out['outcome'], ('redirected', 'closed'))
+            self.assertNotIn('body', out)
+            self.assertFalse((self.root / 'must-not-run').exists())
+            self.assertEqual(before, {p: p.read_bytes() for p in before})
+
+    def test_exact_resume_repeated_delivery_uses_existing_transfer(self):
+        path = self.save(verify='echo ran >> verification-count')
+        for _ in range(2):
+            code, out = self.run_cli('resume', path, '--session', 'receiver', '--exact')
+            self.assertEqual((code, out['outcome'], out['path']), (0, 'resumed', path), out)
+        self.assertEqual((self.root / 'verification-count').read_text(), 'ran\n')
+
     def test_lookup_marks_and_selects_this_terminals_handoff(self):
         mine = self.save('alpha', terminal='term-a')
         self.save('beta', terminal='term-b')

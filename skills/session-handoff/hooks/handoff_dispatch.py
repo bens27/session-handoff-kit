@@ -924,6 +924,9 @@ def route(request, root):
             'Held (%s: %s). Only the user releases a hold; ask them, then %s.' % (hold['scope'], hold['reason'], how))), **common)
     delivery, receipt = delivery_mode(root, session, target['path'], target.get('fingerprint'), request.get('reuse'))
     args = ['resume' if execute else 'prepare', target['path'], '--root', root, '--session', session]
+    requested_target = request.get('target')
+    if requested_target and (os.sep in requested_target or requested_target.endswith('.md')):
+        args += ['--exact']
     if receipt:
         args += ['--reuse-receipt', receipt]
     if execute:  # bounded like the hook fast path; required delivery context is always kept

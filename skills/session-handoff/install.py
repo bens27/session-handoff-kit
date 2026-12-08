@@ -38,7 +38,7 @@ REQUIRED_RUNTIME = {"SKILL.md", "branches/save.md", "branches/resume.md", "conti
 # Explicit product inputs, independent of Git metadata so extracted packages
 # behave exactly like checkouts. Local config, secrets and editor files are not
 # distributable inputs. Update this declaration when adding a product file.
-RUNTIME_PAYLOAD = REQUIRED_RUNTIME | {"lane.py", "hooks/thresholds.example.json"}
+RUNTIME_PAYLOAD = REQUIRED_RUNTIME | {"lane.py", "hooks/thresholds.example.json", "hooks/humanlayer_adapter.py", "branches/humanlayer.md"}
 
 
 def private_runtime_root(root):

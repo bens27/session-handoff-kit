@@ -340,6 +340,22 @@ class IdentityTests(Base):
 class TargetSelectionTests(Base):
     """Audits 5 and 12: exact targets never fall back; owned candidates are deterministic."""
 
+    def test_path_command_stays_exact_if_superseded_after_dispatch(self):
+        self.record_hook_session('sess-a')
+        old = self.save()
+        decision = self.dispatch(operation='resume', target=old, authorization={'source': 'user'})
+        command = shlex.split(decision['next_action']['command'])
+        self.assertIn('--exact', command)
+        new = self.save(body=BODY.replace('Tests red.', 'Tests green.'), predecessor=old)
+        p = subprocess.run(command, cwd=self.root, env=dict(self.env, HANDOFF_TERMINAL_ID='term-a'),
+                           capture_output=True, text=True, timeout=30)
+        out = json.loads(p.stdout)
+        self.assertEqual((p.returncode, out['outcome']), (1, 'redirected'), out)
+        self.assertNotIn('body', out)
+        self.assertNotIn('claim_owner:', Path(new).read_text())
+        topic = self.dispatch(operation='resume', target='parser', authorization={'source': 'user'})
+        self.assertNotIn('--exact', shlex.split(topic['next_action']['command']))
+
     def test_resume_prompt_path_selects_one_of_three_owned_checkpoints(self):
         self.record_hook_session('sess-a')
         paths = [self.save(topic=topic) for topic in ('alpha', 'beta', 'gamma')]
